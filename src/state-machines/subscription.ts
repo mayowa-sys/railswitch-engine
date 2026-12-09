@@ -23,6 +23,7 @@
 // charging   -- CHARGE_FAILED + retryable + retries_remaining --> retrying
 // charging   -- CHARGE_FAILED + (!retryable || exhausted)     --> va_fallback
 // retrying   -- RETRY_DUE                                     --> charging  (loop)
+// retrying   -- TRANSFER_REQUESTED (customer opts for transfer) --> va_fallback
 // va_fallback   -- VA_EXPIRED + ussdEnabled                   --> ussd_fallback
 // va_fallback   -- VA_EXPIRED + !ussdEnabled                  --> whatsapp_fallback (tri-rail)
 // ussd_fallback -- USSD_TIMEOUT                               --> whatsapp_fallback
@@ -92,6 +93,8 @@ export type SubscriptionEvent =
   // Retry pipeline
   | { type: 'RETRY_DUE' }
   | { type: 'RETRIES_EXHAUSTED' }
+  // The customer asked to pay by bank transfer instead of waiting for card retries
+  | { type: 'TRANSFER_REQUESTED'; actor: Actor }
 
   // VA pipeline
   | { type: 'VA_CREATED'; vaId: string; expiresAt: string }
@@ -243,6 +246,7 @@ export const subscriptionMachine = setup({
       on: {
         RETRY_DUE: { target: 'charging' },
         RETRIES_EXHAUSTED: { target: 'va_fallback' },
+        TRANSFER_REQUESTED: { target: 'va_fallback' },
         CANCEL_REQUESTED: { target: 'cancelled' },
         REFUND_REQUESTED: { target: 'refunded' },
       },

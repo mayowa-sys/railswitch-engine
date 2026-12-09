@@ -134,6 +134,39 @@ describe('subscription state machine', () => {
     });
   });
 
+  describe('customer chooses bank transfer', () => {
+    it('retrying -> va_fallback on TRANSFER_REQUESTED, then active on VA credit', () => {
+      const actor = start(makeContext());
+      actor.send({ type: 'START_BILLING' });
+      actor.send({ type: 'CHARGE_FAILED', reason: 'insufficient_funds', retryable: true });
+      expect(actor.getSnapshot().value).toBe('retrying');
+
+      actor.send({ type: 'TRANSFER_REQUESTED', actor: 'customer' });
+      expect(actor.getSnapshot().value).toBe('va_fallback');
+
+      actor.send({ type: 'VA_CREDITED', amount: 500000 });
+      expect(actor.getSnapshot().value).toBe('active');
+    });
+
+    it('ignores TRANSFER_REQUESTED once the cycle is paid', () => {
+      const actor = start(makeContext());
+      actor.send({ type: 'START_BILLING' });
+      actor.send({ type: 'CHARGE_SUCCEEDED', chargeId: 'ch_1' });
+      actor.send({ type: 'TRANSFER_REQUESTED', actor: 'customer' });
+      expect(actor.getSnapshot().value).toBe('active');
+    });
+
+    it('a stale RETRY_DUE after recovery does not start a new charge', () => {
+      const actor = start(makeContext());
+      actor.send({ type: 'START_BILLING' });
+      actor.send({ type: 'CHARGE_FAILED', reason: 'insufficient_funds', retryable: true });
+      actor.send({ type: 'TRANSFER_REQUESTED', actor: 'customer' });
+      actor.send({ type: 'VA_CREDITED', amount: 500000 });
+      actor.send({ type: 'RETRY_DUE' });
+      expect(actor.getSnapshot().value).toBe('active');
+    });
+  });
+
   describe('full cascade', () => {
     it('charging -> retrying -> charging -> va_fallback -> active recovers via VA credit', () => {
       const actor = start(makeContext({ policy: { ...defaultPolicy, maxRetries: 1 } }));

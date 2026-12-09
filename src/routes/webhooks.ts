@@ -10,6 +10,8 @@ import { eq } from 'drizzle-orm';
 import { emitWebhooks } from '../webhooks/emitter.js';
 import { GlobalLogger } from '../utils/logger.js';
 import { createCascadeCoordinator, getOrchestrator } from '../rails/billing-handler-dependencies.js';
+import { BillingsQueue } from '../queues/billings.queue.js';
+import { readPromise, withoutPromise } from '../recovery/promise-to-pay.js';
 
 export const webhooksRouter = Router();
 const logger = new GlobalLogger('WebhookHandler');
@@ -334,6 +336,17 @@ async function handleVAFunded(
     return;
   }
 
+  // A second transfer for a cycle that is already paid must not re-run recovery
+  // or announce a second payment. (Refunding the overpayment is a manual step.)
+  if (invoice.status === 'paid') {
+    logger.warn('virtual_account.funded for an already-paid invoice', {
+      invoiceId: invoice.id,
+      requestId,
+    });
+    await recordProcessed(requestId);
+    return;
+  }
+
   const repo = new DrizzleSubscriptionRepository(db, subscription.merchant_id);
   const wrapper = new SubscriptionWrapper({ repo });
 
@@ -359,6 +372,21 @@ async function handleVAFunded(
     idempotencyKey: `webhook:va_funded:${requestId}`,
   });
 
+  // Only a credit that recovers the subscription settles the invoice. A credit
+  // that arrives in any other state (for example before a transfer account was
+  // opened) is left for a person to reconcile, rather than marking the cycle paid
+  // while the subscription is still being chased.
+  if (result.state !== 'active') {
+    logger.warn('VA credit did not recover the subscription; left for manual reconciliation', {
+      subscriptionId: subscription.id,
+      invoiceId: invoice.id,
+      state: result.state,
+      amountReceived,
+    });
+    await recordProcessed(requestId);
+    return;
+  }
+
   const recoveryFee = Math.round(amountReceived * 0.05); // 5% of recovered amount
   const currentMetadata = (invoice.metadata ?? {}) as Record<string, unknown>;
 
@@ -374,6 +402,19 @@ async function handleVAFunded(
 
   await recordProcessed(requestId);
 
+  // The money is in, so a card retry the customer promised for payday is no longer needed.
+  const promise = readPromise(subscription.metadata);
+  let cancelledRetryDate: string | null = null;
+  if (promise && promise.invoice_id === invoice.id) {
+    const job = BillingsQueue ? await BillingsQueue.getJob(promise.job_id) : undefined;
+    await job?.remove().catch(() => undefined);
+    await db
+      .update(SubscriptionsTable)
+      .set({ metadata: withoutPromise(subscription.metadata) })
+      .where(eq(SubscriptionsTable.id, subscription.id));
+    cancelledRetryDate = promise.date;
+  }
+
   await emitWebhooks({
     event: 'va.credited',
     data: {
@@ -382,6 +423,7 @@ async function handleVAFunded(
       amount_received: amountReceived,
       amount_expected: amountExpected,
       recovery_fee: recoveryFee,
+      cancelled_retry_date: cancelledRetryDate,
     },
     merchant_id: subscription.merchant_id,
   });

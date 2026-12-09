@@ -20,6 +20,24 @@ import { DrizzleSubscriptionRepository } from '../db/drizzle-repository.js';
 import { eq } from 'drizzle-orm';
 import { dispatchWebhookEvent } from '../webhooks/webhook-dispatcher.js';
 
+/** States in which the customer still owes money for the current cycle. */
+const AWAITING_PAYMENT_STATES = new Set([
+  'retrying',
+  'va_fallback',
+  'ussd_fallback',
+  'whatsapp_fallback',
+  'past_due',
+]);
+
+export function isAwaitingPayment(state: string): boolean {
+  return AWAITING_PAYMENT_STATES.has(state);
+}
+
+/** BullMQ job id for a cascade retry, so a pending retry can be found and removed. */
+export function retryJobId(subscriptionId: string, invoiceId: string, retryCount: number): string {
+  return `retry-${subscriptionId}-${invoiceId}-${retryCount}`;
+}
+
 export interface CascadeCoordinatorDeps {
   billingHandler: BillingHandler;
   orchestrator: RailOrchestrator;
@@ -81,8 +99,17 @@ export class CascadeCoordinator {
       idempotencyKey: input.idempotencyKey,
     });
 
-    if (result.status === 'failed' || result.status === 'already_processing') {
+    // Only a real decline advances the cascade. A retry that fires after the
+    // customer moved to another rail (for example a payday retry while they are
+    // paying by transfer) is ignored by the state machine and must not open a
+    // second account or send a failure email.
+    if (result.status === 'failed') {
       await this.handleFailedCharge(input.subscriptionId, input.invoiceId, input.amount, result.context);
+    } else if (result.status === 'already_processing') {
+      this.logger.info('Retry skipped; subscription is not waiting for a card retry', {
+        subscriptionId: input.subscriptionId,
+        state: result.state,
+      });
     }
 
     return result;
@@ -107,6 +134,17 @@ export class CascadeCoordinator {
       .limit(1);
 
     if (!sub) return;
+
+    // A stale retry can fire after the customer has already paid (for example by
+    // bank transfer). RETRY_DUE is a no-op then, and there is nothing to chase,
+    // so don't tell a paid customer their payment failed.
+    if (!isAwaitingPayment(sub.state)) {
+      this.logger.info('Charge not attempted; subscription no longer awaiting payment', {
+        subscriptionId,
+        state: sub.state,
+      });
+      return;
+    }
 
     if (sub.state === 'retrying') {
       await this.scheduleRetry(subscriptionId, invoiceId, amount, sub.retry_count, policy, sub.merchant_id);
@@ -163,7 +201,7 @@ export class CascadeCoordinator {
         amount,
         merchantId,
       },
-      { delay: delayMs },
+      { delay: delayMs, jobId: retryJobId(subscriptionId, invoiceId, retryCount) },
     );
 
     this.logger.info('Cascade retry scheduled', {

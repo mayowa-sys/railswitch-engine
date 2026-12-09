@@ -8,6 +8,8 @@
 //   POST /v1/recovery/:id/promise-to-pay     retry the card on a date the customer names
 //   POST /v1/recovery/:id/transfer-account   one-time bank account for the exact amount
 //   POST /v1/recovery/:id/retry-now          retry the card immediately
+//   POST /v1/recovery/:id/pause              skip this cycle and pause (customer confirmed)
+//   POST /v1/recovery/:id/cancel             cancel the subscription (customer confirmed)
 
 import { Router, type Request, type Response } from 'express';
 import { and, eq } from 'drizzle-orm';
@@ -23,7 +25,7 @@ import { SubscriptionWrapper } from '../wrapper/subscription-wrapper.js';
 import { BillingsQueue } from '../queues/billings.queue.js';
 import { createCascadeCoordinator } from '../rails/billing-handler-dependencies.js';
 import { retryJobId } from '../rails/cascade-coordinator.js';
-import { checkPromiseDate, promiseJobId, readPromise } from '../recovery/promise-to-pay.js';
+import { checkPromiseDate, promiseJobId, readPromise, withoutPromise } from '../recovery/promise-to-pay.js';
 import { GlobalLogger } from '../utils/logger.js';
 
 const logger = new GlobalLogger('Recovery');
@@ -85,6 +87,7 @@ recoveryRouter.get('/:id', async (req: Request, res: Response) => {
       state: sub.state,
       awaiting_payment: ['retrying', 'va_fallback', 'ussd_fallback', 'whatsapp_fallback', 'past_due'].includes(sub.state),
       customer_first_name: (customer?.name ?? '').split(' ')[0] || null,
+      customer_phone: customer?.phone ?? null,
       merchant_name: merchant?.name ?? null,
       plan_name: plan?.name ?? null,
       amount_due_naira: invoice ? koboToNaira(invoice.amount) : null,
@@ -244,8 +247,9 @@ recoveryRouter.post('/:id/retry-now', async (req: Request, res: Response) => {
       invoiceId: invoice.id,
       amount: Number(invoice.amount),
       paymentMethodToken: method.nomba_token,
-      // One manual retry per attempt number: a repeated request replays the same result.
-      idempotencyKey: `recovery:retry-now:${sub.id}:${sub.retry_count}`,
+      // One manual retry per attempt number per invoice: a repeated request replays
+      // the same result, and a new cycle (new invoice) gets fresh keys.
+      idempotencyKey: `recovery:retry-now:${sub.id}:${invoice.id}:${sub.retry_count}`,
     });
 
     res.json({
@@ -258,3 +262,59 @@ recoveryRouter.post('/:id/retry-now', async (req: Request, res: Response) => {
     res.status(500).json({ error: { code: 'INTERNAL_ERROR', message: 'Failed to retry the card' } });
   }
 });
+
+/**
+ * Ends the chase for the current cycle: voids the open invoice and removes any
+ * scheduled card retry or payday promise, so nothing charges the customer later.
+ */
+async function stopChasing(sub: Sub, invoice: Awaited<ReturnType<typeof currentInvoice>>) {
+  if (invoice && invoice.status !== 'paid') {
+    await db.update(InvoicesTable).set({ status: 'void' }).where(eq(InvoicesTable.id, invoice.id));
+    await removeJob(retryJobId(sub.id, invoice.id, sub.retry_count));
+    await removeJob(promiseJobId(sub.id, invoice.id));
+  }
+}
+
+function endAction(type: 'SKIP_CYCLE_REQUESTED' | 'CANCEL_REQUESTED') {
+  return async (req: Request, res: Response) => {
+    try {
+      const sub = await loadOwned(req, res);
+      if (!sub) return;
+      if (req.body?.customer_confirmed !== true) {
+        res.status(400).json({ error: { code: 'CONFIRMATION_REQUIRED', message: 'customer_confirmed must be true' } });
+        return;
+      }
+      const target = type === 'SKIP_CYCLE_REQUESTED' ? 'paused' : 'cancelled';
+      if (sub.state === target) {
+        res.json({ subscription_id: sub.id, state: sub.state });
+        return;
+      }
+      const invoice = await currentInvoice(sub);
+      const wrapper = new SubscriptionWrapper({ repo: new DrizzleSubscriptionRepository(db, sub.merchant_id) });
+      const result = await wrapper.processEvent({
+        subscriptionId: sub.id,
+        event: { type, actor: 'customer', ...(type === 'CANCEL_REQUESTED' ? { reason: String(req.body?.reason ?? 'customer request') } : {}) },
+        idempotencyKey: `recovery:${target}:${sub.id}:${invoice?.id ?? 'none'}`,
+      });
+      if (result.state !== target) {
+        res.status(409).json({ error: { code: 'INVALID_STATE', message: `Can't ${target === 'paused' ? 'pause' : 'cancel'} from ${sub.state}` } });
+        return;
+      }
+      await stopChasing(sub, invoice);
+      await db
+        .update(SubscriptionsTable)
+        .set({
+          metadata: withoutPromise(sub.metadata),
+          ...(target === 'paused' ? { paused_at: new Date() } : { cancelled_at: new Date() }),
+        })
+        .where(eq(SubscriptionsTable.id, sub.id));
+      res.json({ subscription_id: sub.id, state: result.state });
+    } catch (err) {
+      logger.error(`recovery ${type} error`, err as Error);
+      res.status(500).json({ error: { code: 'INTERNAL_ERROR', message: 'Failed to update the subscription' } });
+    }
+  };
+}
+
+recoveryRouter.post('/:id/pause', endAction('SKIP_CYCLE_REQUESTED'));
+recoveryRouter.post('/:id/cancel', endAction('CANCEL_REQUESTED'));

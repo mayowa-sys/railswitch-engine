@@ -19,6 +19,7 @@ import { InvoicesTable } from '../schema/invoices.schema.js';
 import { DrizzleSubscriptionRepository } from '../db/drizzle-repository.js';
 import { eq } from 'drizzle-orm';
 import { dispatchWebhookEvent } from '../webhooks/webhook-dispatcher.js';
+import { emitWebhooks } from '../webhooks/emitter.js';
 
 /** States in which the customer still owes money for the current cycle. */
 const AWAITING_PAYMENT_STATES = new Set([
@@ -159,6 +160,20 @@ export class CascadeCoordinator {
 
     // Send payment failed email
     const [invoice] = await db.select().from(InvoicesTable).where(eq(InvoicesTable.id, invoiceId)).limit(1);
+
+    // Signed with each endpoint's own secret, so receivers (such as a customer
+    // messaging or voice service) can act on it safely.
+    await emitWebhooks({
+      event: 'payment.failed',
+      data: {
+        subscription_id: subscriptionId,
+        invoice_id: invoiceId,
+        state: sub.state,
+        amount_due: invoice ? Number(invoice.amount) : amount,
+        failure_reason: sub.last_failure_reason,
+      },
+      merchant_id: sub.merchant_id,
+    }).catch((err) => this.logger.error('Failed to emit payment.failed', err as Error, { subscriptionId }));
     await this.orchestrator.sendPaymentFailedEmail({
       customerId: sub.customer_id,
       merchantId: sub.merchant_id,

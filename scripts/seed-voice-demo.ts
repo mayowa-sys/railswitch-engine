@@ -11,7 +11,8 @@
 //   npx tsx scripts/seed-voice-demo.ts \
 //     --env-out ../payday-voice/.env \
 //     --webhook-url http://localhost:8080/webhooks/railswitch \
-//     --railswitch-url http://localhost:3001
+//     --railswitch-url http://localhost:3001 \
+//     [--phone +234...]   # where the WhatsApp messages go (your own phone)
 
 import 'dotenv/config';
 import { randomBytes } from 'node:crypto';
@@ -75,10 +76,13 @@ async function main() {
   }
 
   let [customer] = await db.select().from(CustomersTable).where(eq(CustomersTable.merchant_id, merchantId)).limit(1);
+  if (customer && arg('phone')) {
+    await db.update(CustomersTable).set({ phone: arg('phone') }).where(eq(CustomersTable.id, customer.id));
+  }
   if (!customer) {
     [customer] = await db
       .insert(CustomersTable)
-      .values({ merchant_id: merchantId, email: 'ada@example.com', name: 'Ada Okafor' })
+      .values({ merchant_id: merchantId, email: 'ada@example.com', name: 'Ada Okafor', phone: arg('phone') ?? null })
       .returning();
   }
   if (!plan || !customer) throw new Error('could not create plan or customer');

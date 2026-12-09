@@ -167,6 +167,25 @@ describe('subscription state machine', () => {
     });
   });
 
+  describe('customer skips the unpaid cycle', () => {
+    it('retrying -> paused, and va_fallback -> paused, on SKIP_CYCLE_REQUESTED', () => {
+      const a = start(makeContext());
+      a.send({ type: 'START_BILLING' });
+      a.send({ type: 'CHARGE_FAILED', reason: 'insufficient_funds', retryable: true });
+      a.send({ type: 'SKIP_CYCLE_REQUESTED', actor: 'customer' });
+      expect(a.getSnapshot().value).toBe('paused');
+
+      const b = start(makeContext());
+      b.send({ type: 'START_BILLING' });
+      b.send({ type: 'CHARGE_FAILED', reason: 'card_expired', retryable: false });
+      expect(b.getSnapshot().value).toBe('va_fallback');
+      b.send({ type: 'SKIP_CYCLE_REQUESTED', actor: 'customer' });
+      expect(b.getSnapshot().value).toBe('paused');
+      b.send({ type: 'RESUME_REQUESTED', actor: 'customer' });
+      expect(b.getSnapshot().value).toBe('active');
+    });
+  });
+
   describe('full cascade', () => {
     it('charging -> retrying -> charging -> va_fallback -> active recovers via VA credit', () => {
       const actor = start(makeContext({ policy: { ...defaultPolicy, maxRetries: 1 } }));

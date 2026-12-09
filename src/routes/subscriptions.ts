@@ -12,6 +12,8 @@ import { applyPauseAdjustments } from '../proration/pause-subcription.js';
 import { applyResumeAdjustments } from '../proration/resume-plan.js';
 import { preview as prorationPreview } from '../invoice/preview.js';
 import { createBillingHandler } from '../rails/billing-handler-dependencies.js';
+import { BillingsQueue } from '../queues/billings.queue.js';
+import { billNow } from '../subscriptions/bill-now.js';
 import type { Request, Response } from 'express';
 
 export const subscriptionsRouter = Router();
@@ -356,5 +358,41 @@ subscriptionsRouter.post('/:id/preview', async (req: Request, res: Response) => 
       return;
     }
     res.status(500).json({ error: { code: 'INTERNAL_ERROR', message: 'Failed to compute preview' } });
+  }
+});
+
+// Bills a renewal that is already due now, rather than at the next hourly poll.
+// Only for active subscriptions whose next_billing_at has passed; repeated
+// calls for the same period queue one charge.
+subscriptionsRouter.post('/:id/bill-now', async (req: Request, res: Response) => {
+  try {
+    const [sub] = await db
+      .select()
+      .from(SubscriptionsTable)
+      .where(and(eq(SubscriptionsTable.id, String(req.params.id)), eq(SubscriptionsTable.merchant_id, req.merchantId)))
+      .limit(1);
+    if (!sub) {
+      res.status(404).json({ error: { code: 'RESOURCE_NOT_FOUND', message: 'Subscription not found' } });
+      return;
+    }
+    const decision = billNow(sub);
+    if (!decision.ok) {
+      res.status(409).json({
+        error: {
+          code: decision.reason === 'not_due' ? 'NOT_DUE' : 'INVALID_STATE',
+          message: decision.reason === 'not_due' ? 'This renewal is not due yet' : `Subscription is ${sub.state}, not active`,
+        },
+      });
+      return;
+    }
+    if (!BillingsQueue) {
+      res.status(503).json({ error: { code: 'QUEUE_UNAVAILABLE', message: 'Billing queue is not available' } });
+      return;
+    }
+    await BillingsQueue.add('charge', decision.data, { jobId: decision.jobId });
+    res.status(202).json({ queued: true, subscription_id: sub.id });
+  } catch (err) {
+    console.error('[subscriptions] bill-now error:', err);
+    res.status(500).json({ error: { code: 'INTERNAL_ERROR', message: 'Failed to bill subscription' } });
   }
 });

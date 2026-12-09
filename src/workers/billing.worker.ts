@@ -12,6 +12,7 @@ import { getNextBillingDate } from "../utils/interval_util.js";
 import { createBillingHandler, createCascadeCoordinator } from "../rails/billing-handler-dependencies.js";
 import { nextRetryAt } from "../rails/retry-timing.js";
 import { retryJobId } from "../rails/cascade-coordinator.js";
+import { emitWebhooks } from "../webhooks/emitter.js";
 import type { DunningPolicy } from "../state-machines/subscription.js";
 import { CreditsTable } from "../schema/credits.schema.js";
 import * as ProrationHelper from "../proration/proration-helper.js";
@@ -373,6 +374,22 @@ class BillingService {
         next_attempt_at: nextAttempt,
       })
       .where(eq(InvoicesTable.id, invoiceId));
+
+    // Tell the merchant's endpoints now, not only after the first retry fails
+    // an hour later, so a customer-facing service (messages, a voice agent) can
+    // act while the failure is fresh. Signed per endpoint, as in the cascade.
+    const [failedInvoice] = await db.select().from(InvoicesTable).where(eq(InvoicesTable.id, invoiceId)).limit(1);
+    await emitWebhooks({
+      event: 'payment.failed',
+      data: {
+        subscription_id: subId,
+        invoice_id: invoiceId,
+        state: subscription.state,
+        amount_due: failedInvoice ? Number(failedInvoice.amount) : 0,
+        failure_reason: subscription.last_failure_reason,
+      },
+      merchant_id: merchantId,
+    }).catch(() => undefined);
 
     // Schedule cascade coordinator to handle the failure
     if (BillingsQueue) {

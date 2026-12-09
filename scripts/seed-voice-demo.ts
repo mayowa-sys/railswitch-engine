@@ -176,6 +176,7 @@ async function main() {
     RAILSWITCH_API_KEY: rawKey,
     RAILSWITCH_WEBHOOK_SECRET: webhookSecret,
     DEMO_SUBSCRIPTION_ID: sub.id,
+    DEMO_PLAN_ID: plan.id,
   });
 
   console.log(`Seeded ${sub.id} (invoice ${invoice.id}) for merchant ${merchantId}`);

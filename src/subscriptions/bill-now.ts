@@ -6,6 +6,8 @@
 // (or racing the poll's own run for this period) queues a single charge, and
 // the charge job itself still checks the state before charging.
 
+import { renewalKey } from './renewal-key.js';
+
 export interface DueSubscription {
   id: string;
   customer_id: string;
@@ -34,7 +36,7 @@ export function billNow(sub: DueSubscription, now: Date = new Date()): BillNowDe
       subscriptionId: sub.id,
       customerId: sub.customer_id,
       planId: sub.plan_id,
-      idemKey: `billing:${sub.id}`,
+      idemKey: renewalKey(sub.id, sub.next_billing_at),
       merchantId: sub.merchant_id,
     },
   };

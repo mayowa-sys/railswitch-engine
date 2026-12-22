@@ -76,12 +76,16 @@ export class BillingHandler {
     context: SubscriptionContext,
     idempotencyKey: string,
   ): Promise<BillingResult> {
-    const chargeResult = await this.orchestrator.attemptCharge({
-      context,
-      paymentMethodToken,
-      amount,
-      idempotencyKey: `${idempotencyKey}:charge`,
-    });
+    // Credit can cover the whole amount. There is nothing to ask the card for
+    // then, and a provider would reject a charge of zero.
+    const chargeResult = amount > 0
+      ? await this.orchestrator.attemptCharge({
+          context,
+          paymentMethodToken,
+          amount,
+          idempotencyKey: `${idempotencyKey}:charge`,
+        })
+      : { status: 'succeeded' as const, chargeId: `credit:${idempotencyKey}` };
 
     if (chargeResult.status === 'succeeded') {
       const result = await this.wrapper.processEvent({

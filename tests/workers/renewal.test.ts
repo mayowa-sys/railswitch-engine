@@ -14,6 +14,7 @@ import { CustomersTable } from '../../src/schema/customers.schema.js';
 import { PlansTable } from '../../src/schema/plans.schema.js';
 import { PaymentMethodsTable } from '../../src/schema/payment_methods.schema.js';
 import { SubscriptionsTable } from '../../src/schema/subscriptions.schema.js';
+import { CreditsTable } from '../../src/schema/credits.schema.js';
 import { InvoicesTable } from '../../src/schema/invoices.schema.js';
 import { BillingHelper, BillingService } from '../../src/workers/billing.worker.js';
 import { billNow } from '../../src/subscriptions/bill-now.js';
@@ -66,7 +67,11 @@ async function setup(dueAt: Date) {
     return d.data;
   };
   const setDue = (at: Date) => db.update(SubscriptionsTable).set({ next_billing_at: at }).where(eq(SubscriptionsTable.id, id));
-  return { id, charge, wrapper, handler, service, row, invoices, dueJob, setDue };
+  const addCredit = (amount: string) =>
+    db.insert(CreditsTable).values({ amount, merchant_id: mer, subscription_id: id, source: 'downgrade' });
+  const creditUsed = async () =>
+    (await db.select().from(CreditsTable).where(eq(CreditsTable.subscription_id, id))).map((c) => Number(c.amount_consumed));
+  return { addCredit, creditUsed, id, charge, wrapper, handler, service, row, invoices, dueJob, setDue };
 }
 
 describe('subscription renewals', () => {
@@ -115,6 +120,44 @@ describe('subscription renewals', () => {
     expect(await t.invoices()).toHaveLength(1);
     expect(emitWebhooks).toHaveBeenCalledTimes(1);
     expect((await t.row()).next_billing_at!.getTime()).toBeGreaterThan(Date.now());
+  });
+
+  it('charges the price minus the customer credit, and records that amount as paid', async () => {
+    const t = await setup(new Date(Date.now() - HOUR));
+    await t.addCredit('1500.50');
+    await t.service.processCharge(await t.dueJob(), t.handler);
+
+    expect(t.charge.mock.calls.map(([c]) => c.amount)).toEqual([3499.5]);
+    const [invoice] = await t.invoices();
+    expect(invoice).toMatchObject({ status: 'paid', amount: '3499.50', amount_paid: '3499.50' });
+    expect(await t.creditUsed()).toEqual([1500.5]);
+  });
+
+  it('charges exactly the invoiced amount when the credit has fractions of a kobo', async () => {
+    const t = await setup(new Date(Date.now() - HOUR));
+    await t.addCredit('1666.666666');
+    await t.service.processCharge(await t.dueJob(), t.handler);
+
+    const [invoice] = await t.invoices();
+    expect(t.charge.mock.calls[0][0].amount).toBe(Number(invoice.amount));
+    expect(invoice.amount).toBe('3333.33');
+  });
+
+  it('does not touch the card when credit covers the renewal, and keeps the rest for next time', async () => {
+    const t = await setup(new Date(Date.now() - 2 * HOUR));
+    await t.addCredit('7000');
+    await t.service.processCharge(await t.dueJob(), t.handler);
+
+    expect(t.charge).not.toHaveBeenCalled();
+    expect((await t.invoices())[0]).toMatchObject({ status: 'paid', amount: '0.00', amount_paid: '0.00' });
+    expect(await t.creditUsed()).toEqual([5000]);
+    expect(await t.row()).toMatchObject({ state: 'active' });
+    expect(emitWebhooks).not.toHaveBeenCalled();
+
+    await t.setDue(new Date(Date.now() - HOUR));
+    await t.service.processCharge(await t.dueJob(), t.handler);
+    expect(t.charge.mock.calls.map(([c]) => c.amount)).toEqual([3000]);
+    expect(await t.creditUsed()).toEqual([7000]);
   });
 
   it('recognises a period already billed under the old key, so deploying cannot charge it twice', async () => {

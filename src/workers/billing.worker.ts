@@ -296,13 +296,14 @@ export class BillingService {
     const result = await billingHandler.bill({
       subscriptionId: data.subscriptionId,
       invoiceId: invoice.id,
-      amount: plan.amount,
+      // Charge what was invoiced: the plan price minus any credit just used.
+      amount: Number(invoice.amount),
       paymentMethodToken: defaultPaymentMethod.nomba_token,
       idempotencyKey: data.idemKey,
     });
 
     if (result.status === "paid") {
-      await this.handleSuccessfulPayment(data.subscriptionId, invoice.id, plan);
+      await this.handleSuccessfulPayment(data.subscriptionId, invoice, plan);
     } else if (result.status === "already_processing") {
       // Another job got to this renewal first. No charge was attempted here, so
       // it isn't a failure: drop this job's invoice and tell nobody.
@@ -401,10 +402,10 @@ export class BillingService {
 
   private async handleSuccessfulPayment(
     subscriptionId: string,
-    invoiceId: string,
+    invoice: typeof InvoicesTable.$inferSelect,
     plan: Plan,
   ) {
-    await BillingHelper.markInvoiceAsPaid(invoiceId, `${plan.amount}`);
+    await BillingHelper.markInvoiceAsPaid(invoice.id, invoice.amount);
 
     const nextBillingDate = getNextBillingDate(
       new Date(),

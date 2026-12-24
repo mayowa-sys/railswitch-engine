@@ -371,24 +371,28 @@ export class CascadeCoordinator {
     }
   }
 
-  /** Part of the money has arrived, so stop asking for all of it until a person decides. */
-  private async isHeldForReview(subscriptionId: string): Promise<boolean> {
+  /**
+   * Should a recovery timer still act? Not if it was started for an earlier cycle,
+   * and not once part of the money has arrived: a person decides what happens then.
+   */
+  private async isStillChasing(subscriptionId: string, invoiceId?: string): Promise<boolean> {
     const [row] = await db
       .select({ invoice: InvoicesTable })
       .from(SubscriptionsTable)
       .innerJoin(InvoicesTable, eq(InvoicesTable.id, SubscriptionsTable.current_invoice_id))
       .where(eq(SubscriptionsTable.id, subscriptionId))
       .limit(1);
-    if (!isUnderReview(row?.invoice)) return false;
+    if (invoiceId && row?.invoice.id !== invoiceId) return false;
+    if (!isUnderReview(row?.invoice)) return true;
     this.logger.warn('Invoice is part paid; recovery is paused for a person to review', { subscriptionId });
-    return true;
+    return false;
   }
 
   /**
    * Handle VA expiry: advance to WhatsApp fallback.
    */
   async handleVAExpiry(subscriptionId: string, invoiceId: string, merchantId: string) {
-    if (await this.isHeldForReview(subscriptionId)) return;
+    if (!(await this.isStillChasing(subscriptionId, invoiceId))) return;
     this.logger.info('VA expired, advancing to WhatsApp fallback', { subscriptionId });
 
     const repo = new DrizzleSubscriptionRepository(db, merchantId);
@@ -401,7 +405,7 @@ export class CascadeCoordinator {
         idempotencyKey: `cascade:va_expired:${invoiceId}`,
       });
 
-      if (result.state === 'whatsapp_fallback') {
+      if (result.transitioned && result.state === 'whatsapp_fallback') {
         await this.initiateWhatsAppFallback(subscriptionId, invoiceId);
       }
     } catch (err) {
@@ -440,7 +444,7 @@ export class CascadeCoordinator {
       if (BillingsQueue) {
         await BillingsQueue.add(
           'grace_expiry_check',
-          { subscriptionId, merchantId: sub.merchant_id },
+          { subscriptionId, merchantId: sub.merchant_id, invoiceId },
           { delay: graceHours * 60 * 60 * 1000 },
         );
       }
@@ -456,20 +460,23 @@ export class CascadeCoordinator {
 
   /**
    * Handle grace expiry: advance to past_due.
+   * Timers started before they carried an invoice id leave it out.
    */
-  async handleGraceExpiry(subscriptionId: string, merchantId: string) {
-    if (await this.isHeldForReview(subscriptionId)) return;
+  async handleGraceExpiry(subscriptionId: string, merchantId: string, invoiceId?: string) {
+    if (!(await this.isStillChasing(subscriptionId, invoiceId))) return;
     this.logger.info('Grace period expired, advancing to past_due', { subscriptionId });
 
     const repo = new DrizzleSubscriptionRepository(db, merchantId);
     const wrapper = new SubscriptionWrapper({ repo });
 
     try {
-      await wrapper.processEvent({
+      const result = await wrapper.processEvent({
         subscriptionId,
         event: { type: 'GRACE_EXPIRED' },
-        idempotencyKey: `cascade:grace_expired:${subscriptionId}:${Date.now()}`,
+        idempotencyKey: `cascade:grace_expired:${invoiceId ?? `${subscriptionId}:${Date.now()}`}`,
       });
+      // The customer may have paid in the meantime. Then there is nothing to ask for.
+      if (!result.transitioned) return;
 
       this.logger.info('Subscription moved to past_due', { subscriptionId });
 

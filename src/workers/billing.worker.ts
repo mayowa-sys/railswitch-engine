@@ -53,6 +53,7 @@ interface VAExpiryData {
 interface GraceExpiryData {
   subscriptionId: string;
   merchantId: string;
+  invoiceId?: string;
 }
 
 type BillingJobData = ChargeSubscriptionData | TrialConversionData | CascadeRetryData | VAExpiryData | GraceExpiryData;
@@ -595,7 +596,7 @@ export const BillingWorker = process.env.REDIS_URL
         case "grace_expiry_check": {
           const data = job.data as GraceExpiryData;
           const coordinator = createCascadeCoordinator(data.merchantId);
-          await coordinator.handleGraceExpiry(data.subscriptionId, data.merchantId);
+          await coordinator.handleGraceExpiry(data.subscriptionId, data.merchantId, data.invoiceId);
           break;
         }
         case "trial_conversion": {

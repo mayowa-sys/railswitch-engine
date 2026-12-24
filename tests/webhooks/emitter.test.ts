@@ -19,7 +19,7 @@ import { PlansTable } from '../../src/schema/plans.schema.js';
 import { SubscriptionsTable } from '../../src/schema/subscriptions.schema.js';
 import { InvoicesTable } from '../../src/schema/invoices.schema.js';
 import { WebhookEndpointsTable } from '../../src/schema/webhook_endpoints.schema.js';
-import { WebhookDeliveryAttemptsTable } from '../../src/schema/webhook_events.schema.js';
+import { WebhookDeliveryAttemptsTable, WebhookEventsTable } from '../../src/schema/webhook_events.schema.js';
 import { MockNombaClient } from '../../src/rails/mock-nomba-client.js';
 import { createCascadeCoordinator } from '../../src/rails/billing-handler-dependencies.js';
 import { emitWebhooks, retryPendingDeliveries } from '../../src/webhooks/emitter.js';
@@ -34,8 +34,8 @@ interface Received { headers: IncomingHttpHeaders; body: string; event: string; 
 const inbox = new Map<string, Received[]>();
 /** What the merchant's server replies; undefined means it never answers. */
 let reply: number | undefined = 200;
-/** Resolves when the merchant's server may reply. */
-let hold: Promise<void> | undefined;
+/** Paths whose server waits for this before it replies. */
+const hold = new Map<string, Promise<void>>();
 let receiver: Server;
 let url: string;
 
@@ -46,7 +46,7 @@ beforeAll(async () => {
     req.on('end', () => {
       const parsed = JSON.parse(body) as Pick<Received, 'event' | 'data'>;
       inbox.set(req.url!, [...(inbox.get(req.url!) ?? []), { headers: req.headers, body, ...parsed }]);
-      void Promise.resolve(hold).then(() => reply && res.writeHead(reply).end());
+      void Promise.resolve(hold.get(req.url!)).then(() => reply && res.writeHead(reply).end());
     });
   });
   url = `http://127.0.0.1:${(receiver.address() as AddressInfo).port}`;
@@ -54,7 +54,7 @@ beforeAll(async () => {
 beforeEach(() => {
   vi.restoreAllMocks();
   reply = 200;
-  hold = undefined;
+  hold.clear();
 });
 afterAll(async () => {
   receiver.closeAllConnections();
@@ -91,8 +91,22 @@ async function setup() {
     });
   };
   const deliveries = () => db.select().from(WebhookDeliveryAttemptsTable).where(eq(WebhookDeliveryAttemptsTable.merchant_id, mer));
+  /** Holds the merchant's server back. Call the result to let it reply. */
+  const holdReplies = () => {
+    let answer = () => {};
+    hold.set(path, new Promise((resolve) => { answer = resolve; }));
+    return answer;
+  };
+  /** Deliveries of one event that are waiting for the retry job. */
+  const queueDeliveries = async (count: number, next_attempt_at: Date) => {
+    const [endpoint] = await db.select().from(WebhookEndpointsTable).where(eq(WebhookEndpointsTable.merchant_id, mer));
+    const [event] = await db.insert(WebhookEventsTable).values({ merchant_id: mer, event: 'payment.failed', payload: { n: 1 } }).returning();
+    await db.insert(WebhookDeliveryAttemptsTable).values(
+      Array.from({ length: count }, () => ({ merchant_id: mer, endpoint_id: endpoint!.id, event_id: event!.id, attempts: 1, next_attempt_at })),
+    );
+  };
   const state = async () => (await db.select().from(SubscriptionsTable).where(eq(SubscriptionsTable.id, sub)))[0]!.state;
-  return { mer, sub, inv, secret, key, received, names, decline, deliveries, state };
+  return { mer, sub, inv, secret, key, received, names, decline, deliveries, state, holdReplies, queueDeliveries };
 }
 const settle = () => new Promise((resolve) => setTimeout(resolve, 250));
 
@@ -139,8 +153,7 @@ describe('webhooks to merchants', () => {
 
   it('records a slow delivery after the request, when its connection serves another merchant', async () => {
     const [t, other] = [await setup(), await setup()];
-    let answer = () => {};
-    hold = new Promise((resolve) => { answer = resolve; });
+    const answer = t.holdReplies();
     await runAsTenant(t.mer, () => emitWebhooks({ event: 'cascade.recovered', data: {}, merchant_id: t.mer }));
     await vi.waitFor(() => expect(t.received()).toHaveLength(1));
 
@@ -192,5 +205,42 @@ describe('webhooks to merchants', () => {
     await retryPendingDeliveries();
     expect(t.received()).toHaveLength(2);
     expect((await t.deliveries())[0]?.status).toBe('delivered');
+  });
+
+  describe('the retry job', () => {
+    const minutesAgo = (m: number) => new Date(Date.now() - m * 60_000);
+
+    it("isn't blocked by deliveries that aren't due, or whose endpoint is disabled", async () => {
+      const [waiting, disabled, due] = [await setup(), await setup(), await setup()];
+      await waiting.queueDeliveries(30, minutesAgo(-60));
+      await disabled.queueDeliveries(30, minutesAgo(60));
+      await db.update(WebhookEndpointsTable).set({ status: 'disabled' }).where(eq(WebhookEndpointsTable.merchant_id, disabled.mer));
+      await due.queueDeliveries(1, minutesAgo(1));
+
+      await retryPendingDeliveries();
+      expect(due.received()).toHaveLength(1);
+      expect(waiting.received()).toEqual([]);
+      expect(disabled.received()).toEqual([]);
+    });
+
+    it('sends to other merchants while one server is slow', async () => {
+      const [slow, quick] = [await setup(), await setup()];
+      const answer = slow.holdReplies();
+      await slow.queueDeliveries(3, minutesAgo(60));
+      await quick.queueDeliveries(1, minutesAgo(1));
+
+      const job = retryPendingDeliveries();
+      await vi.waitFor(() => expect(quick.received()).toHaveLength(1)).finally(answer);
+      await job;
+      expect(slow.received()).toHaveLength(3);
+    });
+
+    it('sends every due delivery once, however many are waiting', async () => {
+      const t = await setup();
+      await t.queueDeliveries(60, minutesAgo(1));
+      await Promise.all([retryPendingDeliveries(), retryPendingDeliveries()]);
+      expect(t.received()).toHaveLength(60);
+      expect((await t.deliveries()).every((d) => d.status === 'delivered')).toBe(true);
+    });
   });
 });

@@ -5,7 +5,7 @@ import { createHmac } from 'node:crypto';
 import { db, runAsSystem } from '../db/client.js';
 import { WebhookEndpointsTable } from '../schema/webhook_endpoints.schema.js';
 import { WebhookEventsTable, WebhookDeliveryAttemptsTable } from '../schema/webhook_events.schema.js';
-import { eq, and } from 'drizzle-orm';
+import { and, eq, lte, ne } from 'drizzle-orm';
 import { GlobalLogger } from '../utils/logger.js';
 
 const logger = new GlobalLogger('Webhooks');
@@ -13,6 +13,7 @@ const logger = new GlobalLogger('Webhooks');
 /** How long to wait before the next attempt, by the number of attempts made. */
 const RETRY_BACKOFF_MS = [0, 30_000, 120_000, 600_000, 1_800_000, 7_200_000, 18_000_000, 36_000_000, 86_400_000];
 const MAX_ATTEMPTS = 9;
+const RETRY_BATCH = 25;
 
 interface WebhookPayload {
   event: string;
@@ -107,34 +108,37 @@ async function markFailing(endpointId: string): Promise<void> {
     .where(and(eq(WebhookEndpointsTable.id, endpointId), eq(WebhookEndpointsTable.status, 'active')));
 }
 
-/** Retries pending deliveries. Called periodically (e.g., every 5 min). */
+let retrying = false;
+
+/**
+ * Send every delivery that is due again, oldest first. Called every 5 minutes.
+ * A batch is sent at once, so a slow server holds the others up for 10 seconds at most.
+ */
 export async function retryPendingDeliveries(): Promise<void> {
-  const now = new Date();
-
-  const pending = await db
-    .select()
-    .from(WebhookDeliveryAttemptsTable)
-    .where(eq(WebhookDeliveryAttemptsTable.status, 'pending'))
-    .limit(25);
-
-  for (const delivery of pending) {
-    if (!delivery.next_attempt_at || delivery.next_attempt_at > now) continue;
-
-    const [endpoint] = await db
-      .select()
-      .from(WebhookEndpointsTable)
-      .where(eq(WebhookEndpointsTable.id, delivery.endpoint_id))
-      .limit(1);
-
-    if (!endpoint || endpoint.status === 'disabled') continue;
-
-    const [event] = await db
-      .select()
-      .from(WebhookEventsTable)
-      .where(eq(WebhookEventsTable.id, delivery.event_id))
-      .limit(1);
-
-    if (!event) continue;
-    await deliver(delivery, endpoint, event.event, event.payload);
+  if (retrying) return; // the last run is still working through a backlog
+  retrying = true;
+  try {
+    const dueBy = new Date();
+    let sent: number;
+    do {
+      const batch = await db
+        .select({ delivery: WebhookDeliveryAttemptsTable, endpoint: WebhookEndpointsTable, event: WebhookEventsTable })
+        .from(WebhookDeliveryAttemptsTable)
+        .innerJoin(WebhookEndpointsTable, eq(WebhookEndpointsTable.id, WebhookDeliveryAttemptsTable.endpoint_id))
+        .innerJoin(WebhookEventsTable, eq(WebhookEventsTable.id, WebhookDeliveryAttemptsTable.event_id))
+        .where(
+          and(
+            eq(WebhookDeliveryAttemptsTable.status, 'pending'),
+            lte(WebhookDeliveryAttemptsTable.next_attempt_at, dueBy),
+            ne(WebhookEndpointsTable.status, 'disabled'),
+          ),
+        )
+        .orderBy(WebhookDeliveryAttemptsTable.next_attempt_at)
+        .limit(RETRY_BATCH);
+      await Promise.all(batch.map(({ delivery, endpoint, event }) => deliver(delivery, endpoint, event.event, event.payload)));
+      sent = batch.length;
+    } while (sent === RETRY_BATCH);
+  } finally {
+    retrying = false;
   }
 }

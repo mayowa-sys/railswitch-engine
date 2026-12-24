@@ -245,6 +245,8 @@ export const subscriptionMachine = setup({
             actions: 'recordFailure',
           },
         ],
+        // The answer to the charge was lost, and a person confirmed the payment.
+        PAYMENT_RECORDED: { target: 'active', actions: 'resetRetryCount' },
         CANCEL_REQUESTED: { target: 'cancelled' },
         REFUND_REQUESTED: { target: 'refunded' },
       },

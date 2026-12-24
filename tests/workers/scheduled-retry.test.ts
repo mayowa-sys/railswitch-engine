@@ -164,3 +164,48 @@ describe('a card payment confirmed by both the charge and the webhook', () => {
     expect(vi.mocked(emitWebhooks).mock.calls.map(([w]) => w.event)).toEqual(['charge.succeeded']);
   });
 });
+
+describe('a charge that never got an answer', () => {
+  const poll = () => bull.run({ name: 'poll_subscriptions', data: {} });
+  const told = (sub: string) =>
+    vi.mocked(emitWebhooks).mock.calls.map(([w]) => w).filter((w) => w.data.subscription_id === sub);
+  /** The charge started this long ago, and the worker heard nothing back. */
+  async function lostCharge(minutesAgo: number) {
+    const t = await setup();
+    const charge = vi.spyOn(MockNombaClient.prototype, 'chargeCard').mockRejectedValue(new Error('socket hang up'));
+    await expect(bull.run(t.job)).rejects.toThrow('socket hang up');
+    expect((await t.row()).state).toBe('charging');
+    // Replace the audit row rather than edit it: audit rows can't be changed by design.
+    await db.delete(AuditLog).where(eq(AuditLog.subscription_id, t.sub));
+    await db.insert(AuditLog).values({
+      merchant_id: mer, subscription_id: t.sub, from_state: 'retrying', to_state: 'charging', actor: 'system',
+      reason: 'RETRY_DUE', timestamp: new Date(Date.now() - minutesAgo * 60_000),
+    });
+    return { ...t, charge };
+  }
+
+  it('is reported to the merchant once, and never charged again by itself', async () => {
+    const { sub, inv, row, charge } = await lostCharge(61);
+    await poll();
+    await poll();
+    expect(told(sub)).toEqual([
+      { event: 'charge.unconfirmed', merchant_id: mer, data: expect.objectContaining({ subscription_id: sub, invoice_id: inv, amount_due: 5000 }) },
+    ]);
+    expect(charge).toHaveBeenCalledTimes(1);
+    expect((await row()).state).toBe('charging');
+  });
+
+  it("isn't reported while Nomba may still send the answer", async () => {
+    const { sub } = await lostCharge(45);
+    await poll();
+    expect(told(sub)).toEqual([]);
+  });
+
+  it('can be settled by a person who has checked with Nomba', async () => {
+    const { sub, row, invoices } = await lostCharge(61);
+    const res = await request(app).post(`/v1/actions/${sub}/mark-recovered`).set('Authorization', `Bearer ${key}`).send({ reason: 'seen in Nomba' });
+    expect(res.status).toBe(200);
+    expect((await row()).state).toBe('active');
+    expect((await invoices())[0]!.status).toBe('paid');
+  });
+});

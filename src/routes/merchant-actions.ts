@@ -76,7 +76,8 @@ merchantActionsRouter.post('/:id/mark-recovered', async (req: Request, res: Resp
       return;
     }
 
-    if (!isAwaitingPayment(sub.state)) {
+    // `charging` too: the answer to a charge can be lost, and then only a person can settle it.
+    if (sub.state !== 'charging' && !isAwaitingPayment(sub.state)) {
       res.status(400).json({ error: { code: 'INVALID_STATE', message: 'Subscription is not in a cascade state' } });
       return;
     }

@@ -4,7 +4,7 @@ import { BillingsQueue } from "../queues/billings.queue.js";
 import { GlobalLogger } from "../utils/logger.js";
 import { db } from "../db/client.js";
 import { SubscriptionsTable } from "../schema/subscriptions.schema.js";
-import { lte, gte, or, sql, eq, and, gt } from "drizzle-orm";
+import { lte, gte, or, sql, eq, and, gt, desc } from "drizzle-orm";
 import { Plan, PlansTable } from "../schema/plans.schema.js";
 import { PaymentMethodsTable } from "../schema/payment_methods.schema.js";
 import { InvoicesTable } from "../schema/invoices.schema.js";
@@ -16,6 +16,7 @@ import { amountDue, isUnderReview, markPaidByCard } from "../invoices/receipts.j
 import { emitWebhooks } from "../webhooks/emitter.js";
 import type { DunningPolicy } from "../state-machines/subscription.js";
 import { CreditsTable } from "../schema/credits.schema.js";
+import { AuditLog } from "../schema/audit_log.schema.js";
 import { ProcessedEventsTable } from "../schema/processed_events.schema.js";
 import * as ProrationHelper from "../proration/proration-helper.js";
 import { renewalKey } from "../subscriptions/renewal-key.js";
@@ -55,6 +56,9 @@ interface GraceExpiryData {
 }
 
 type BillingJobData = ChargeSubscriptionData | TrialConversionData | CascadeRetryData | VAExpiryData | GraceExpiryData;
+
+/** Nomba resends a webhook for about 42 minutes. After an hour, no answer is coming. */
+const UNCONFIRMED_AFTER_MS = 60 * 60 * 1000;
 
 export class BillingHelper {
   async getPendingSubscriptions() {
@@ -211,6 +215,65 @@ export class BillingService {
         );
       }
     });
+  }
+
+  /**
+   * A charge whose answer was lost (the worker stopped, or Nomba timed out) leaves
+   * the subscription in `charging`. The customer may have paid, so it is never
+   * charged again automatically: the merchant is told, once, to check with Nomba.
+   */
+  async reportUnconfirmedCharges() {
+    const charging = await db
+      .selectDistinctOn([SubscriptionsTable.id], {
+        id: SubscriptionsTable.id,
+        merchantId: SubscriptionsTable.merchant_id,
+        invoice: InvoicesTable,
+        attemptId: AuditLog.id,
+        since: AuditLog.timestamp,
+      })
+      .from(SubscriptionsTable)
+      .innerJoin(InvoicesTable, eq(InvoicesTable.id, SubscriptionsTable.current_invoice_id))
+      .innerJoin(
+        AuditLog,
+        and(
+          eq(AuditLog.merchant_id, SubscriptionsTable.merchant_id),
+          eq(AuditLog.subscription_id, SubscriptionsTable.id),
+          eq(AuditLog.to_state, "charging"),
+        ),
+      )
+      .where(eq(SubscriptionsTable.state, "charging"))
+      .orderBy(SubscriptionsTable.id, desc(AuditLog.timestamp));
+
+    for (const { id, merchantId, invoice, attemptId, since } of charging) {
+      if (!since || Date.now() - since.getTime() < UNCONFIRMED_AFTER_MS) continue;
+      const firstReport = await db
+        .insert(ProcessedEventsTable)
+        .values({
+          merchant_id: merchantId,
+          subscription_id: id,
+          idempotency_key: `charge:unconfirmed:${attemptId}`,
+          cached_state: "charging",
+          cached_context: { eventType: "unconfirmed_charge", invoiceId: invoice.id },
+        })
+        .onConflictDoNothing()
+        .returning({ id: ProcessedEventsTable.id });
+      if (firstReport.length === 0) continue;
+
+      this.logger.warn("Charge never got an answer; left for a person to check with Nomba", {
+        subscriptionId: id,
+        invoiceId: invoice.id,
+      });
+      await emitWebhooks({
+        event: "charge.unconfirmed",
+        data: {
+          subscription_id: id,
+          invoice_id: invoice.id,
+          amount_due: amountDue(invoice),
+          charging_since: since.toISOString(),
+        },
+        merchant_id: merchantId,
+      }).catch((err) => this.logger.error("Failed to emit charge.unconfirmed", err as Error, { subscriptionId: id }));
+    }
   }
 
   async processCharge(
@@ -495,6 +558,7 @@ export const BillingWorker = process.env.REDIS_URL
         case "poll_subscriptions":
           await billingService.pollForPendingSubscriptions();
           await billingService.pollForEndingTrials();
+          await billingService.reportUnconfirmedCharges();
           break;
         case "charge": {
           if (!isChargeData(job.data)) {

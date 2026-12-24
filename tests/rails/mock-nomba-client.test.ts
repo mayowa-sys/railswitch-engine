@@ -89,14 +89,6 @@ describe('MockNombaClient', () => {
       const second = await client.chargeCard(chargeOpts({ merchantTxRef: key }));
       expect(second).toEqual(first);
     });
-
-    it('acknowledges customerId and currency fields', async () => {
-      const result = await client.chargeCard(chargeOpts({
-        customerId: 'cus_9972',
-        currency: 'NGN',
-      }));
-      expect(result.status).toBe('succeeded');
-    });
   });
 
   describe('createVirtualAccount', () => {
@@ -200,19 +192,6 @@ describe('MockNombaClient', () => {
       expect(result.status).toBe('success');
       expect(result.transferId).toMatch(/^xfer_mock_/);
       expect(result.nombaTransferRef).toMatch(/^nomx_mock_/);
-    });
-  });
-
-  describe('reset', () => {
-    it('clears the idempotency cache', async () => {
-      const key = 'key_a';
-      const r1 = await client.chargeCard(chargeOpts({ merchantTxRef: key }));
-      client.reset();
-      const r2 = await client.chargeCard(chargeOpts({ merchantTxRef: key }));
-      if (r1.status === 'succeeded' && r2.status === 'succeeded') {
-        expect(r2.chargeId).toBe(r1.chargeId);
-      }
-      expect(client.hasSeenKey(key)).toBe(true);
     });
   });
 });

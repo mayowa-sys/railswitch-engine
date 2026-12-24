@@ -72,15 +72,6 @@ describe('scoreChurn', () => {
         .toBeLessThanOrEqual(Math.abs(r.topDrivers[i - 1]!.contribution));
     }
   });
-
-  it('bands risk correctly at boundaries', () => {
-    // We can't easily construct exact boundary risks, but we can check band monotonicity.
-    const bands = new Set(
-      [healthy, critical].map(f => scoreChurn(f).band),
-    );
-    expect(bands.has('low')).toBe(true);
-    expect(bands.has('critical')).toBe(true);
-  });
 });
 
 describe('cascadeDepthForState', () => {

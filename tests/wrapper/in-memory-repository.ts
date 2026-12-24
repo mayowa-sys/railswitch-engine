@@ -1,6 +1,6 @@
 //
 // Test seam. Implements SubscriptionRepository without any database.
-// Mirrors the contract of the future Drizzle impl: transactions roll
+// Mirrors the contract of DrizzleSubscriptionRepository: transactions roll
 // back on error, audit entries persist atomically with state, etc.
 
 import type { AuditEntry, SubscriptionContext } from '../../src/state-machines/subscription.js';

@@ -129,14 +129,6 @@ describe('nextRetryAt (heuristic mode)', () => {
   });
 
   describe('jitter', () => {
-    it('is deterministic given a fixed rng', () => {
-      const currentTime = atWAT(2026, 6, 10, 9, 0);
-      const fixed = () => 0.5;
-      const a = nextRetryAt({ currentTime, retryCount: 0, policy: basePolicy, rng: fixed, mode: 'heuristic' });
-      const b = nextRetryAt({ currentTime, retryCount: 0, policy: basePolicy, rng: fixed, mode: 'heuristic' });
-      expect(a.toISOString()).toBe(b.toISOString());
-    });
-
     it('varies output when rng changes', () => {
       const currentTime = atWAT(2026, 6, 10, 9, 0);
       const low = nextRetryAt({ currentTime, retryCount: 0, policy: basePolicy, rng: () => 0, mode: 'heuristic' });

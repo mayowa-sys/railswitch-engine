@@ -213,3 +213,104 @@ describe('a card payment confirmed late', () => {
     expect(await status()).toEqual({ state: 'cancelled', invoice: 'paid' });
   });
 });
+
+describe('how much arrived', () => {
+  /** The same transfer, for a different amount of naira. */
+  const transfer = (event: Event, naira: number | undefined, requestId = event.requestId) => ({
+    ...event, requestId, data: { ...event.data, transaction: { ...event.data.transaction, transactionAmount: naira } },
+  }) as Event;
+  const invoiceRow = async (inv: string) => (await db.select().from(InvoicesTable).where(eq(InvoicesTable.id, inv)))[0]!;
+  const told = () => vi.mocked(emitWebhooks).mock.calls.map(([w]) => w.event);
+
+  it('records a short transfer, tells the merchant, and leaves the cycle unpaid', async () => {
+    const { event, status, inv } = await setup('va_fallback');
+    const short = transfer(event, 30);
+    expect((await post(short, signed(short))).status).toBe(200);
+    expect(await status()).toEqual({ state: 'va_fallback', invoice: 'open' });
+    expect(Number((await invoiceRow(inv)).amount_paid)).toBe(3000);
+    expect(vi.mocked(emitWebhooks).mock.calls.map(([w]) => w)).toEqual([
+      expect.objectContaining({
+        event: 'payment.short',
+        data: expect.objectContaining({ invoice_id: inv, amount_received: 3000, amount_expected: 5000, amount_due: 2000 }),
+      }),
+    ]);
+
+    expect((await post(short, signed(short))).body.deduplicated).toBe(true);
+    expect(Number((await invoiceRow(inv)).amount_paid)).toBe(3000);
+    expect(told()).toHaveLength(1);
+  });
+
+  it('adds up copies of one short transfer once, even when they arrive together', async () => {
+    const { event, status, inv } = await setup('va_fallback');
+    const short = transfer(event, 30);
+    await Promise.all([1, 2, 3, 4].map(() => post(short, signed(short))));
+    expect(Number((await invoiceRow(inv)).amount_paid)).toBe(3000);
+    expect(await status()).toEqual({ state: 'va_fallback', invoice: 'open' });
+    expect(told()).toEqual(['payment.short']);
+  });
+
+  it('settles the cycle once a second transfer covers the rest', async () => {
+    const { event, status, inv } = await setup('va_fallback');
+    for (const [naira, id] of [[30, 'a'], [20, 'b']] as const) {
+      const part = transfer(event, naira, `${event.requestId}_${id}`);
+      expect((await post(part, signed(part))).status).toBe(200);
+    }
+    expect(await status()).toEqual({ state: 'active', invoice: 'paid' });
+    expect(Number((await invoiceRow(inv)).amount_paid)).toBe(5000);
+    expect(told()).toEqual(['payment.short', 'va.credited']);
+  });
+
+  it("doesn't settle a transfer whose amount Nomba left out", async () => {
+    const { event, status } = await setup('va_fallback');
+    const unknown = transfer(event, undefined);
+    expect((await post(unknown, signed(unknown))).status).toBe(200);
+    expect(await status()).toEqual({ state: 'va_fallback', invoice: 'open' });
+  });
+
+  it('settles an overpaid cycle, records all of it, and takes no fee on the excess', async () => {
+    const { event, status, inv } = await setup('va_fallback');
+    const over = transfer(event, 70);
+    expect((await post(over, signed(over))).status).toBe(200);
+    expect(await status()).toEqual({ state: 'active', invoice: 'paid' });
+    expect(await invoiceRow(inv)).toMatchObject({ amount_paid: '7000.00', metadata: { recovery_fee: 250 } });
+  });
+
+  it('records a second transfer for a paid cycle without announcing a second payment', async () => {
+    const { event, status, inv } = await setup('va_fallback');
+    await post(event, signed(event));
+    const second = transfer(event, 50, `${event.requestId}_again`);
+    expect((await post(second, signed(second))).status).toBe(200);
+    await post(second, signed(second));
+    expect(await status()).toEqual({ state: 'active', invoice: 'paid' });
+    expect(Number((await invoiceRow(inv)).amount_paid)).toBe(10_000);
+    expect(told()).toEqual(['va.credited']);
+  });
+
+  it("doesn't call an exact payment short because the invoice has a fraction of a kobo", async () => {
+    const { event, status, inv } = await setup('va_fallback');
+    await db.update(InvoicesTable).set({ amount: '3333.33' }).where(eq(InvoicesTable.id, inv));
+    const exact = transfer(event, 33.33); // what we asked Nomba to collect
+    expect((await post(exact, signed(exact))).status).toBe(200);
+    expect(await status()).toEqual({ state: 'active', invoice: 'paid' });
+  });
+
+  it("doesn't clear this cycle with a transfer for an older invoice", async () => {
+    const { event, sub, inv, status } = await setup('va_fallback');
+    const older = `${inv}_old`;
+    await db.insert(InvoicesTable).values({
+      id: older, merchant_id: mer, subscription_id: sub, amount: '5000', currency: 'NGN', status: 'open', due_date: new Date(),
+    });
+    const late = { ...event, data: { ...event.data, transaction: { ...event.data.transaction, aliasAccountReference: accountReference(older) } } } as Event;
+    expect((await post(late, signed(late))).status).toBe(200);
+    expect(await status()).toEqual({ state: 'va_fallback', invoice: 'open' });
+    expect(await invoiceRow(older)).toMatchObject({ status: 'open', amount_paid: '5000.00' });
+  });
+
+  it("doesn't settle a cycle with a short card payment either", async () => {
+    const { event, status, inv } = await setup('retrying');
+    const short = transfer(event, 30);
+    expect((await post(short, signed(short))).status).toBe(200);
+    expect(await status()).toEqual({ state: 'retrying', invoice: 'open' });
+    expect(Number((await invoiceRow(inv)).amount_paid)).toBe(3000);
+  });
+});

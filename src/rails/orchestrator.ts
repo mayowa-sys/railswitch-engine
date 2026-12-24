@@ -31,6 +31,7 @@ import { SubscriptionsTable } from '../schema/subscriptions.schema.js';
 import { InvoicesTable } from '../schema/invoices.schema.js';
 import { PlansTable } from '../schema/plans.schema.js';
 import { eq } from 'drizzle-orm';
+import { amountDue } from '../invoices/receipts.js';
 
 export interface OrchestratorLogger {
   info(msg: string, meta?: Record<string, unknown>): void;
@@ -203,7 +204,7 @@ export class RailOrchestrator {
       to: customer?.phone ?? '2348000000000',
       accountNumber: subscription?.va_id ?? undefined,
       bankName: 'Nomba',
-      amount: invoice ? koboToNaira(Number(invoice.amount)) : undefined,
+      amount: invoice ? koboToNaira(amountDue(invoice)) : undefined,
       reference: input.invoiceId,
       paymentLink: portalLink,
       customerName: customer?.name ?? undefined,

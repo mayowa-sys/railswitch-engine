@@ -20,6 +20,7 @@ import { DrizzleSubscriptionRepository } from '../db/drizzle-repository.js';
 import { eq } from 'drizzle-orm';
 import { dispatchWebhookEvent } from '../webhooks/webhook-dispatcher.js';
 import { emitWebhooks } from '../webhooks/emitter.js';
+import { isUnderReview } from '../invoices/receipts.js';
 
 /** States in which the customer still owes money for the current cycle. */
 const AWAITING_PAYMENT_STATES = new Set([
@@ -91,7 +92,23 @@ export class CascadeCoordinator {
     amount: number;
     paymentMethodToken: string;
     idempotencyKey: string;
-  }): Promise<BillingResult> {
+  }): Promise<Pick<BillingResult, 'status' | 'state'>> {
+    const [due] = await db
+      .select({ state: SubscriptionsTable.state, invoice: InvoicesTable })
+      .from(SubscriptionsTable)
+      .innerJoin(InvoicesTable, eq(InvoicesTable.id, SubscriptionsTable.current_invoice_id))
+      .where(eq(SubscriptionsTable.id, input.subscriptionId))
+      .limit(1);
+    // Never charge for a cycle that is over, or one the customer has already paid towards.
+    if (!due || due.invoice.id !== input.invoiceId || due.invoice.status === 'paid' || isUnderReview(due.invoice)) {
+      this.logger.warn('Retry skipped; the invoice is not waiting for a card payment', {
+        subscriptionId: input.subscriptionId,
+        invoiceId: input.invoiceId,
+        state: due?.state,
+      });
+      return { status: 'already_processing', state: due?.state ?? 'not_found' };
+    }
+
     const result = await this.billingHandler.retry({
       subscriptionId: input.subscriptionId,
       invoiceId: input.invoiceId,
@@ -310,10 +327,24 @@ export class CascadeCoordinator {
     }
   }
 
+  /** Part of the money has arrived, so stop asking for all of it until a person decides. */
+  private async isHeldForReview(subscriptionId: string): Promise<boolean> {
+    const [row] = await db
+      .select({ invoice: InvoicesTable })
+      .from(SubscriptionsTable)
+      .innerJoin(InvoicesTable, eq(InvoicesTable.id, SubscriptionsTable.current_invoice_id))
+      .where(eq(SubscriptionsTable.id, subscriptionId))
+      .limit(1);
+    if (!isUnderReview(row?.invoice)) return false;
+    this.logger.warn('Invoice is part paid; recovery is paused for a person to review', { subscriptionId });
+    return true;
+  }
+
   /**
    * Handle VA expiry: advance to WhatsApp fallback.
    */
   async handleVAExpiry(subscriptionId: string, invoiceId: string, merchantId: string) {
+    if (await this.isHeldForReview(subscriptionId)) return;
     this.logger.info('VA expired, advancing to WhatsApp fallback', { subscriptionId });
 
     const repo = new DrizzleSubscriptionRepository(db, merchantId);
@@ -383,6 +414,7 @@ export class CascadeCoordinator {
    * Handle grace expiry: advance to past_due.
    */
   async handleGraceExpiry(subscriptionId: string, merchantId: string) {
+    if (await this.isHeldForReview(subscriptionId)) return;
     this.logger.info('Grace period expired, advancing to past_due', { subscriptionId });
 
     const repo = new DrizzleSubscriptionRepository(db, merchantId);

@@ -14,6 +14,7 @@ import { BillingsQueue } from '../queues/billings.queue.js';
 import { invoiceIdFrom, nairaToKobo } from '../rails/nomba-format.js';
 import { retryJobId } from '../rails/cascade-coordinator.js';
 import { readPromise, withoutPromise } from '../recovery/promise-to-pay.js';
+import { amountDue, invoicedAmount, recordReceipt } from '../invoices/receipts.js';
 
 export const webhooksRouter = Router();
 const logger = new GlobalLogger('WebhookHandler');
@@ -105,6 +106,31 @@ webhooksRouter.post('/nomba', async (req: Request, res: Response) => {
 function receivedKobo(transaction: Record<string, unknown>): number | undefined {
   const naira = Number(transaction.transactionAmount ?? NaN);
   return Number.isFinite(naira) ? nairaToKobo(naira) : undefined;
+}
+
+/** Tell the merchant once that money arrived but the bill is still open. */
+async function reportShortPayment(
+  requestId: string,
+  subscription: typeof SubscriptionsTable.$inferSelect,
+  invoice: typeof InvoicesTable.$inferSelect,
+  amountReceived: number,
+) {
+  const amounts = {
+    amount_received: amountReceived,
+    amount_expected: invoicedAmount(invoice),
+    amount_due: amountDue(invoice),
+  };
+  logger.warn('Payment is less than the invoice; cycle left unpaid for a person to review', {
+    subscriptionId: subscription.id,
+    invoiceId: invoice.id,
+    ...amounts,
+  });
+  if (!(await recordProcessed(requestId, subscription))) return;
+  await emitWebhooks({
+    event: 'payment.short',
+    data: { subscription_id: subscription.id, invoice_id: invoice.id, ...amounts },
+    merchant_id: subscription.merchant_id,
+  });
 }
 
 async function handlePaymentSuccess(
@@ -230,6 +256,14 @@ async function handlePaymentSuccess(
     return;
   }
 
+  if (invoice) {
+    ({ invoice } = await recordReceipt(invoice, subscription, { requestId, amount, unlessPaid: true }));
+    if (invoice.status !== 'paid' && amountDue(invoice) > 0) {
+      await reportShortPayment(requestId, subscription, invoice, amount);
+      return;
+    }
+  }
+
   // Advance state machine: charge succeeded. The confirmation can arrive after the
   // cascade has moved on, so it settles any state that is still owed money, but only
   // if it pays the current invoice: an older payment must not clear this cycle.
@@ -260,7 +294,6 @@ async function handlePaymentSuccess(
       .update(InvoicesTable)
       .set({
         status: 'paid',
-        amount_paid: String(amount),
         paid_at: new Date(),
       })
       .where(eq(InvoicesTable.id, invoice.id));
@@ -310,77 +343,78 @@ async function handleVAFunded(
     return;
   }
 
-  const invoice = invoices[0];
-    if (!invoice) return;
+  const found = invoices[0]!;
 
   const [subscription] = await db
     .select()
     .from(SubscriptionsTable)
-    .where(eq(SubscriptionsTable.id, invoice.subscription_id))
+    .where(eq(SubscriptionsTable.id, found.subscription_id))
     .limit(1);
 
   if (!subscription) return;
 
+  // The other two are older test formats, already in kobo.
+  const amountReceived = receivedKobo(transaction) ?? Number(eventData.amountReceived ?? eventData.amount ?? NaN);
+  if (!(amountReceived > 0)) {
+    logger.warn('Transfer event does not say how much arrived; left for manual reconciliation', {
+      invoiceId: found.id,
+      requestId,
+    });
+    await recordProcessed(requestId, subscription);
+    return;
+  }
+  const { invoice, isNew } = await recordReceipt(found, subscription, { requestId, amount: amountReceived });
+
   // A second transfer for a cycle that is already paid must not re-run recovery
   // or announce a second payment. (Refunding the overpayment is a manual step.)
   if (invoice.status === 'paid') {
-    logger.warn('virtual_account.funded for an already-paid invoice', {
-      invoiceId: invoice.id,
-      requestId,
-    });
-    // Not recorded: this may be a second copy of the event that is settling the
-    // invoice right now, and that copy still has to record it and tell the merchant.
+    logger.warn('Transfer for an already-paid invoice; left for manual refund', { invoiceId: invoice.id, requestId });
+    // A copy of a transfer we already counted isn't marked as handled: the event may
+    // still be settling the invoice, and that copy has to tell the merchant.
+    if (isNew) await recordProcessed(requestId, subscription);
     return;
   }
 
-  const repo = new DrizzleSubscriptionRepository(db, subscription.merchant_id);
-  const wrapper = new SubscriptionWrapper({ repo });
-
-  const amountReceived = receivedKobo(transaction) ?? Number(eventData.amountReceived ?? eventData.amount ?? invoice.amount);
-  const amountExpected = Number(eventData.amountExpected ?? invoice.amount);
-
-  // Handle under/over payment
-  if (amountReceived < amountExpected) {
-    logger.warn('VA short-payment detected', {
-      accountRef,
-      amountReceived,
-      amountExpected,
-    });
+  if (amountDue(invoice) > 0) {
+    await reportShortPayment(requestId, subscription, invoice, amountReceived);
+    return;
   }
 
-  // Advance state machine: VA credited
-  const result = await wrapper.processEvent({
-    subscriptionId: subscription.id,
-    event: {
-      type: 'VA_CREDITED',
-      amount: amountReceived,
-    },
-    idempotencyKey: `webhook:va_funded:${requestId}`,
-  });
+  // Advance state machine: VA credited. A transfer for an older invoice must not
+  // clear this cycle.
+  const isCurrent = invoice.id === subscription.current_invoice_id;
+  let state: string = subscription.state;
+  if (isCurrent) {
+    const wrapper = new SubscriptionWrapper({ repo: new DrizzleSubscriptionRepository(db, subscription.merchant_id) });
+    ({ state } = await wrapper.processEvent({
+      subscriptionId: subscription.id,
+      event: { type: 'VA_CREDITED', amount: Number(invoice.amount_paid) },
+      idempotencyKey: `webhook:va_funded:${requestId}`,
+    }));
+  }
 
   // Only a credit that recovers the subscription settles the invoice. A credit
   // that arrives in any other state (for example before a transfer account was
   // opened) is left for a person to reconcile, rather than marking the cycle paid
   // while the subscription is still being chased.
-  if (result.state !== 'active') {
+  if (!isCurrent || state !== 'active') {
     logger.warn('VA credit did not recover the subscription; left for manual reconciliation', {
       subscriptionId: subscription.id,
       invoiceId: invoice.id,
-      state: result.state,
+      state,
       amountReceived,
     });
     await recordProcessed(requestId, subscription);
     return;
   }
 
-  const recoveryFee = Math.round(amountReceived * 0.05); // 5% of recovered amount
+  const recoveryFee = Math.round(invoicedAmount(invoice) * 0.05); // 5% of the bill, not of any overpayment
   const currentMetadata = (invoice.metadata ?? {}) as Record<string, unknown>;
 
   await db
     .update(InvoicesTable)
     .set({
       status: 'paid',
-      amount_paid: String(amountReceived),
       paid_at: new Date(),
       metadata: { ...currentMetadata, recovery_fee: recoveryFee },
     })
@@ -395,9 +429,10 @@ async function handleVAFunded(
     event: 'va.credited',
     data: {
       subscription_id: subscription.id,
-      invoice_id: invoice?.id ?? subscription?.id ?? '',
+      invoice_id: invoice.id,
       amount_received: amountReceived,
-      amount_expected: amountExpected,
+      amount_expected: invoicedAmount(invoice),
+      amount_paid: Number(invoice.amount_paid),
       recovery_fee: recoveryFee,
       cancelled_retry_date: cancelledRetryDate,
     },
@@ -406,7 +441,7 @@ async function handleVAFunded(
 
   logger.info('virtual_account.funded processed', {
     subscriptionId: subscription.id,
-    newState: result.state,
+    newState: state,
   });
 }
 

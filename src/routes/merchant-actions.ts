@@ -12,7 +12,9 @@ import { CustomersTable } from '../schema/customers.schema.js';
 import { DrizzleSubscriptionRepository } from '../db/drizzle-repository.js';
 import { SubscriptionWrapper } from '../wrapper/subscription-wrapper.js';
 import { RailOrchestrator } from '../rails/orchestrator.js';
+import { isAwaitingPayment } from '../rails/cascade-coordinator.js';
 import { dispatchWebhookEvent } from '../webhooks/webhook-dispatcher.js';
+import { amountDue } from '../invoices/receipts.js';
 import { GlobalLogger } from '../utils/logger.js';
 import type { DunningPolicy } from '../state-machines/subscription.js';
 
@@ -74,8 +76,7 @@ merchantActionsRouter.post('/:id/mark-recovered', async (req: Request, res: Resp
       return;
     }
 
-    const cascadeStates = ['retrying', 'va_fallback', 'whatsapp_fallback', 'past_due'];
-    if (!cascadeStates.includes(sub.state)) {
+    if (!isAwaitingPayment(sub.state)) {
       res.status(400).json({ error: { code: 'INVALID_STATE', message: 'Subscription is not in a cascade state' } });
       return;
     }
@@ -110,7 +111,8 @@ merchantActionsRouter.post('/:id/mark-recovered', async (req: Request, res: Resp
       customerId: sub.customer_id,
       merchantId,
       invoiceId: sub.current_invoice_id ?? '',
-      amount: invoice ? Number(invoice.amount) : 0,
+      // Only claim what arrived. Nothing recorded means the merchant was paid outside RailSwitch.
+      amount: invoice ? Number(invoice.amount_paid) || Number(invoice.amount) : 0,
     }).catch(err => logger.error('Failed to send recovery email', err as Error));
 
     res.json({ success: true, message: 'Subscription marked as recovered' });
@@ -142,7 +144,7 @@ merchantActionsRouter.post('/:id/send-reminder', async (req: Request, res: Respo
     const [plan] = await db.select().from(PlansTable).where(eq(PlansTable.id, sub.plan_id)).limit(1);
 
     const orchestrator = new RailOrchestrator({ nomba: null as any });
-    const amount = invoice ? Number(invoice.amount) : 0;
+    const amount = invoice ? amountDue(invoice) : 0;
     const dayNumber = sub.retry_count;
 
     if (channel === 'email' || channel === 'both' || !channel) {

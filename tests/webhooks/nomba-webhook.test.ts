@@ -14,6 +14,11 @@ import { SubscriptionsTable } from '../../src/schema/subscriptions.schema.js';
 import { InvoicesTable } from '../../src/schema/invoices.schema.js';
 import { ProcessedEventsTable } from '../../src/schema/processed_events.schema.js';
 import { emitWebhooks } from '../../src/webhooks/emitter.js';
+import { MockNombaClient } from '../../src/rails/mock-nomba-client.js';
+import { RailOrchestrator } from '../../src/rails/orchestrator.js';
+import { BillingHandler } from '../../src/rails/billing-handler.js';
+import { SubscriptionWrapper } from '../../src/wrapper/subscription-wrapper.js';
+import { DrizzleSubscriptionRepository } from '../../src/db/drizzle-repository.js';
 
 vi.mock('../../src/queues/billings.queue.js', () => ({ BillingsQueue: null }));
 vi.mock('../../src/webhooks/emitter.js', () => ({ emitWebhooks: vi.fn(async () => undefined) }));
@@ -37,7 +42,8 @@ beforeEach(() => {
 afterEach(() => vi.unstubAllEnvs());
 afterAll(() => pool.end());
 
-async function setup(state: 'charging' | 'va_fallback') {
+type State = 'charging' | 'retrying' | 'va_fallback' | 'ussd_fallback' | 'whatsapp_fallback' | 'past_due' | 'cancelled';
+async function setup(state: State) {
   const sub = `sub_hook${run}${n}`;
   const inv = `inv_hook${run}${n++}`;
   await db.insert(SubscriptionsTable).values({
@@ -67,7 +73,7 @@ async function setup(state: 'charging' | 'va_fallback') {
     state: (await db.select().from(SubscriptionsTable).where(eq(SubscriptionsTable.id, sub)))[0]?.state,
     invoice: (await db.select().from(InvoicesTable).where(eq(InvoicesTable.id, inv)))[0]?.status,
   });
-  return { event, status, sub };
+  return { event, status, sub, inv };
 }
 type Event = Awaited<ReturnType<typeof setup>>['event'];
 
@@ -139,5 +145,65 @@ describe('Nomba webhook replays', () => {
     expect((await post(event, signed(event))).body).toEqual({ status: 'ok', deduplicated: true });
     expect(await status()).toEqual({ state: 'active', invoice: 'paid' });
     expect(emitWebhooks).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe('a card payment confirmed late', () => {
+  const quiet = { info: vi.fn(), warn: vi.fn(), error: vi.fn() };
+  /** Runs the card retry that was already scheduled, and counts real charges. */
+  async function runRetry(sub: string, inv: string) {
+    const nomba = new MockNombaClient();
+    const charge = vi.spyOn(nomba, 'chargeCard');
+    const wrapper = new SubscriptionWrapper({ repo: new DrizzleSubscriptionRepository(db, mer), logger: quiet });
+    await new BillingHandler(wrapper, new RailOrchestrator({ nomba, logger: quiet })).retry({
+      subscriptionId: sub, invoiceId: inv, amount: 5000, paymentMethodToken: 'tok_good', idempotencyKey: `late:${sub}:${n++}`,
+    });
+    return charge.mock.calls.length;
+  }
+  // Same event, but a card payment rather than a transfer.
+  const cardEvent = (event: Event, inv: string) => ({
+    ...event,
+    data: {
+      merchant: { ...event.data.merchant, merchantTxRef: inv, amount: 5000 },
+      transaction: { ...event.data.transaction, type: 'online_checkout', aliasAccountReference: undefined },
+    },
+  }) as Event;
+
+  it('charges the card when nothing was paid (control)', async () => {
+    const { sub, inv } = await setup('retrying');
+    expect(await runRetry(sub, inv)).toBe(1);
+  });
+
+  it.each(['retrying', 'va_fallback', 'ussd_fallback', 'whatsapp_fallback', 'past_due'] as const)(
+    'settles the cycle from %s and is never charged again',
+    async (state) => {
+      const { event, status, sub, inv } = await setup(state);
+      const card = cardEvent(event, inv);
+      expect((await post(card, signed(card))).status).toBe(200);
+      expect(await status()).toEqual({ state: 'active', invoice: 'paid' });
+      expect(await runRetry(sub, inv)).toBe(0);
+      expect(emitWebhooks).toHaveBeenCalledTimes(1);
+    },
+  );
+
+  it("doesn't settle this cycle with a payment for an older invoice", async () => {
+    const { event, sub, inv } = await setup('retrying');
+    const older = `${inv}_old`;
+    await db.insert(InvoicesTable).values({
+      id: older, merchant_id: mer, subscription_id: sub, amount: '5000', currency: 'NGN', status: 'open', due_date: new Date(),
+    });
+    const card = cardEvent(event, older);
+    expect((await post(card, signed(card))).status).toBe(200);
+    const [row] = await db.select().from(SubscriptionsTable).where(eq(SubscriptionsTable.id, sub));
+    const [paid] = await db.select().from(InvoicesTable).where(eq(InvoicesTable.id, older));
+    const [current] = await db.select().from(InvoicesTable).where(eq(InvoicesTable.id, inv));
+    expect([row?.state, paid?.status, current?.status]).toEqual(['retrying', 'paid', 'open']);
+  });
+
+  it("doesn't reopen a cancelled subscription", async () => {
+    const { event, status, inv } = await setup('cancelled');
+    const card = cardEvent(event, inv);
+    expect((await post(card, signed(card))).status).toBe(200);
+    expect(await status()).toEqual({ state: 'cancelled', invoice: 'paid' });
   });
 });

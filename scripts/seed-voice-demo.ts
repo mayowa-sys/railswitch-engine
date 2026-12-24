@@ -175,6 +175,8 @@ async function main() {
     RAILSWITCH_URL: railswitchUrl,
     RAILSWITCH_API_KEY: rawKey,
     RAILSWITCH_WEBHOOK_SECRET: webhookSecret,
+    // Lets the voice agent's transfer simulator sign events the way this engine expects.
+    RAILSWITCH_NOMBA_WEBHOOK_SECRET: process.env.NOMBA_WEBHOOK_SECRET ?? '',
     DEMO_SUBSCRIPTION_ID: sub.id,
     DEMO_PLAN_ID: plan.id,
   });

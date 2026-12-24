@@ -11,6 +11,7 @@ import { verifyNombaSignature } from '../webhooks/nomba-signature.js';
 import { GlobalLogger } from '../utils/logger.js';
 import { createCascadeCoordinator, getOrchestrator } from '../rails/billing-handler-dependencies.js';
 import { BillingsQueue } from '../queues/billings.queue.js';
+import { retryJobId } from '../rails/cascade-coordinator.js';
 import { readPromise, withoutPromise } from '../recovery/promise-to-pay.js';
 
 export const webhooksRouter = Router();
@@ -244,15 +245,29 @@ async function handlePaymentSuccess(
     return;
   }
 
-  // Advance state machine: charge succeeded
-  const result = await wrapper.processEvent({
-    subscriptionId: subscription.id,
-    event: {
-      type: 'CHARGE_SUCCEEDED',
-      chargeId: requestId,
-    },
-    idempotencyKey: `webhook:payment_success:${requestId}`,
-  });
+  // Advance state machine: charge succeeded. The confirmation can arrive after the
+  // cascade has moved on, so it settles any state that is still owed money, but only
+  // if it pays the current invoice: an older payment must not clear this cycle.
+  let newState: string = subscription.state;
+  if (subscription.state === 'charging' || (invoice && invoice.id === subscription.current_invoice_id)) {
+    const result = await wrapper.processEvent({
+      subscriptionId: subscription.id,
+      event: {
+        type: 'CHARGE_SUCCEEDED',
+        chargeId: requestId,
+      },
+      idempotencyKey: `webhook:payment_success:${requestId}`,
+    });
+    newState = result.state;
+    if (invoice && newState === 'active') await cancelPendingRetries(subscription, invoice.id);
+  }
+  if (newState !== 'active') {
+    logger.warn('Card payment did not settle the subscription; needs manual reconciliation', {
+      subscriptionId: subscription.id,
+      invoiceId: invoice?.id,
+      state: newState,
+    });
+  }
 
   // Mark invoice as paid if it exists
   if (invoice) {
@@ -282,7 +297,7 @@ async function handlePaymentSuccess(
 
   logger.info('payment_success processed', {
     subscriptionId: subscription.id,
-    newState: result.state,
+    newState,
   });
 }
 
@@ -388,18 +403,7 @@ async function handleVAFunded(
 
   const firstCopy = await recordProcessed(requestId, subscription);
 
-  // The money is in, so a card retry the customer promised for payday is no longer needed.
-  const promise = readPromise(subscription.metadata);
-  let cancelledRetryDate: string | null = null;
-  if (promise && promise.invoice_id === invoice.id) {
-    const job = BillingsQueue ? await BillingsQueue.getJob(promise.job_id) : undefined;
-    await job?.remove().catch(() => undefined);
-    await db
-      .update(SubscriptionsTable)
-      .set({ metadata: withoutPromise(subscription.metadata) })
-      .where(eq(SubscriptionsTable.id, subscription.id));
-    cancelledRetryDate = promise.date;
-  }
+  const cancelledRetryDate = await cancelPendingRetries(subscription, invoice.id);
 
   if (!firstCopy) return;
   await emitWebhooks({
@@ -419,6 +423,32 @@ async function handleVAFunded(
     subscriptionId: subscription.id,
     newState: result.state,
   });
+}
+
+/**
+ * The money is in, so remove the card retries still queued for this invoice: the
+ * cascade's own, and one the customer promised for payday. Returns the promised
+ * date if there was one. A retry that is already running is stopped by the state
+ * machine instead.
+ */
+async function cancelPendingRetries(
+  subscription: typeof SubscriptionsTable.$inferSelect,
+  invoiceId: string,
+): Promise<string | null> {
+  const removeJob = async (jobId: string) => {
+    const job = BillingsQueue ? await BillingsQueue.getJob(jobId) : undefined;
+    await job?.remove().catch(() => undefined);
+  };
+  await removeJob(retryJobId(subscription.id, invoiceId, subscription.retry_count));
+
+  const promise = readPromise(subscription.metadata);
+  if (!promise || promise.invoice_id !== invoiceId) return null;
+  await removeJob(promise.job_id);
+  await db
+    .update(SubscriptionsTable)
+    .set({ metadata: withoutPromise(subscription.metadata) })
+    .where(eq(SubscriptionsTable.id, subscription.id));
+  return promise.date;
 }
 
 /**

@@ -192,8 +192,8 @@ describe('a card payment confirmed late', () => {
     },
   );
 
-  it("doesn't settle this cycle with a payment for an older invoice", async () => {
-    const { event, sub, inv } = await setup('retrying');
+  it.each(['retrying', 'charging'] as const)("doesn't settle this cycle (%s) with a payment for an older invoice", async (state) => {
+    const { event, sub, inv } = await setup(state);
     const older = `${inv}_old`;
     await db.insert(InvoicesTable).values({
       id: older, merchant_id: mer, subscription_id: sub, amount: '5000', currency: 'NGN', status: 'open', due_date: new Date(),
@@ -203,7 +203,7 @@ describe('a card payment confirmed late', () => {
     const [row] = await db.select().from(SubscriptionsTable).where(eq(SubscriptionsTable.id, sub));
     const [paid] = await db.select().from(InvoicesTable).where(eq(InvoicesTable.id, older));
     const [current] = await db.select().from(InvoicesTable).where(eq(InvoicesTable.id, inv));
-    expect([row?.state, paid?.status, current?.status]).toEqual(['retrying', 'paid', 'open']);
+    expect([row?.state, paid?.status, current?.status]).toEqual([state, 'paid', 'open']);
   });
 
   it("doesn't reopen a cancelled subscription", async () => {
@@ -292,6 +292,42 @@ describe('how much arrived', () => {
     const exact = transfer(event, 33.33); // what we asked Nomba to collect
     expect((await post(exact, signed(exact))).status).toBe(200);
     expect(await status()).toEqual({ state: 'active', invoice: 'paid' });
+  });
+
+  it('announces one payment when two different transfers settle the cycle together', async () => {
+    const { event, status, inv } = await setup('va_fallback');
+    // Hold both until each has added its money, then let them race to settle.
+    const settle = SubscriptionWrapper.prototype.processEvent;
+    let waiting = 0;
+    let release!: () => void;
+    const both = new Promise<void>((resolve) => { release = resolve; });
+    const spy = vi.spyOn(SubscriptionWrapper.prototype, 'processEvent').mockImplementation(async function (this: SubscriptionWrapper, input) {
+      if (++waiting === 2) release();
+      await both;
+      return settle.call(this, input);
+    });
+    const other = transfer(event, 50, `${event.requestId}_other`);
+    const replies = await Promise.all([post(event, signed(event)), post(other, signed(other))]);
+    spy.mockRestore();
+    expect(replies.map((r) => r.status)).toEqual([200, 200]);
+    expect(await status()).toEqual({ state: 'active', invoice: 'paid' });
+    expect(Number((await invoiceRow(inv)).amount_paid)).toBe(10_000);
+    expect(told()).toEqual(['va.credited']);
+  });
+
+  it('still tells the merchant when we stopped between settling and telling', async () => {
+    const { event, status } = await setup('va_fallback');
+    const settle = SubscriptionWrapper.prototype.processEvent;
+    const spy = vi.spyOn(SubscriptionWrapper.prototype, 'processEvent').mockImplementationOnce(async function (this: SubscriptionWrapper, input) {
+      await settle.call(this, input);
+      throw new Error('stopped here');
+    });
+    expect((await post(event, signed(event))).status).toBe(500);
+    spy.mockRestore();
+    expect(await status()).toEqual({ state: 'active', invoice: 'open' });
+    expect((await post(event, signed(event))).status).toBe(200);
+    expect(await status()).toEqual({ state: 'active', invoice: 'paid' });
+    expect(told()).toEqual(['va.credited']);
   });
 
   it("doesn't clear this cycle with a transfer for an older invoice", async () => {

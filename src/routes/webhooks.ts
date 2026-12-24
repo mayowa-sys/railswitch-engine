@@ -5,7 +5,7 @@ import { SubscriptionsTable } from '../schema/subscriptions.schema.js';
 import { ProcessedEventsTable } from '../schema/processed_events.schema.js';
 import { DrizzleSubscriptionRepository } from '../db/drizzle-repository.js';
 import { SubscriptionWrapper } from '../wrapper/subscription-wrapper.js';
-import { eq } from 'drizzle-orm';
+import { and, eq, ne } from 'drizzle-orm';
 import { emitWebhooks } from '../webhooks/emitter.js';
 import { verifyNombaSignature } from '../webhooks/nomba-signature.js';
 import { GlobalLogger } from '../utils/logger.js';
@@ -268,7 +268,8 @@ async function handlePaymentSuccess(
   // cascade has moved on, so it settles any state that is still owed money, but only
   // if it pays the current invoice: an older payment must not clear this cycle.
   let newState: string = subscription.state;
-  if (subscription.state === 'charging' || (invoice && invoice.id === subscription.current_invoice_id)) {
+  // Without an invoice there is only the state to go by.
+  if (invoice ? invoice.id === subscription.current_invoice_id : subscription.state === 'charging') {
     const result = await wrapper.processEvent({
       subscriptionId: subscription.id,
       event: {
@@ -411,14 +412,21 @@ async function handleVAFunded(
   const recoveryFee = Math.round(invoicedAmount(invoice) * 0.05); // 5% of the bill, not of any overpayment
   const currentMetadata = (invoice.metadata ?? {}) as Record<string, unknown>;
 
-  await db
+  // Whichever transfer settles the invoice tells the merchant, once. Not recorded as
+  // handled here: the one that settled it may be another copy of this same event.
+  const settled = await db
     .update(InvoicesTable)
     .set({
       status: 'paid',
       paid_at: new Date(),
       metadata: { ...currentMetadata, recovery_fee: recoveryFee },
     })
-    .where(eq(InvoicesTable.id, invoice.id));
+    .where(and(eq(InvoicesTable.id, invoice.id), ne(InvoicesTable.status, 'paid')))
+    .returning({ id: InvoicesTable.id });
+  if (settled.length === 0) {
+    logger.warn('Invoice was settled by another transfer at the same moment', { invoiceId: invoice.id, requestId });
+    return;
+  }
 
   const firstCopy = await recordProcessed(requestId, subscription);
 

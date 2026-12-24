@@ -12,6 +12,7 @@ import { getNextBillingDate } from "../utils/interval_util.js";
 import { createBillingHandler, createCascadeCoordinator } from "../rails/billing-handler-dependencies.js";
 import { nextRetryAt } from "../rails/retry-timing.js";
 import { retryJobId } from "../rails/cascade-coordinator.js";
+import { amountDue, isUnderReview, markPaidByCard } from "../invoices/receipts.js";
 import { emitWebhooks } from "../webhooks/emitter.js";
 import type { DunningPolicy } from "../state-machines/subscription.js";
 import { CreditsTable } from "../schema/credits.schema.js";
@@ -110,17 +111,6 @@ export class BillingHelper {
       .limit(1);
     if (!sub) throw new Error(`Subscription ${subscriptionId} not found`);
     return this.getDefaultPaymentMethod(sub.customer_id);
-  }
-
-  static async markInvoiceAsPaid(invoiceId: string, amount: string) {
-    await db
-      .update(InvoicesTable)
-      .set({
-        status: "paid",
-        amount_paid: amount,
-        paid_at: new Date(),
-      })
-      .where(eq(InvoicesTable.id, invoiceId));
   }
 
   static async updateSubscriptionNextBillingDate(
@@ -406,7 +396,7 @@ export class BillingService {
     invoice: typeof InvoicesTable.$inferSelect,
     plan: Plan,
   ) {
-    await BillingHelper.markInvoiceAsPaid(invoice.id, invoice.amount);
+    await markPaidByCard(invoice.id, invoice.amount);
 
     const nextBillingDate = getNextBillingDate(
       new Date(),
@@ -426,6 +416,16 @@ export class BillingService {
       .where(eq(SubscriptionsTable.id, subId));
 
     if (!subscription) return;
+
+    // Part of the money arrived while the card was being charged: a person decides.
+    const [failedInvoice] = await db.select().from(InvoicesTable).where(eq(InvoicesTable.id, invoiceId)).limit(1);
+    if (isUnderReview(failedInvoice)) {
+      this.logger.warn('Charge declined, but part of the money has arrived; left for a person to review', {
+        subscriptionId: subId,
+        invoiceId,
+      });
+      return;
+    }
 
     const shouldRetry =
       subscription.retry_count < subscription.policy.maxRetries;
@@ -448,14 +448,13 @@ export class BillingService {
     // Tell the merchant's endpoints now, not only after the first retry fails
     // an hour later, so a customer-facing service (messages, a voice agent) can
     // act while the failure is fresh. Signed per endpoint, as in the cascade.
-    const [failedInvoice] = await db.select().from(InvoicesTable).where(eq(InvoicesTable.id, invoiceId)).limit(1);
     await emitWebhooks({
       event: 'payment.failed',
       data: {
         subscription_id: subId,
         invoice_id: invoiceId,
         state: subscription.state,
-        amount_due: failedInvoice ? Number(failedInvoice.amount) : 0,
+        amount_due: failedInvoice ? amountDue(failedInvoice) : 0,
         failure_reason: subscription.last_failure_reason,
       },
       merchant_id: merchantId,

@@ -26,6 +26,17 @@ export const isUnderReview = (invoice: Invoice | undefined | null): boolean =>
   Boolean(invoice && invoice.status !== 'paid' && Number(invoice.amount_paid) > 0);
 
 /**
+ * The card was charged for the whole bill. Does nothing if Nomba's webhook got here
+ * first, so the payment is counted once whichever arrives first.
+ */
+export async function markPaidByCard(invoiceId: string, amount: number | string): Promise<void> {
+  await db
+    .update(InvoicesTable)
+    .set({ status: 'paid', amount_paid: String(amount), paid_at: new Date() })
+    .where(and(eq(InvoicesTable.id, invoiceId), ne(InvoicesTable.status, 'paid')));
+}
+
+/**
  * Adds a payment to the invoice, once per provider event however often it is sent.
  * Returns the invoice as it now stands.
  *

@@ -9,7 +9,7 @@ import { PlansTable } from "../schema/plans.schema.js";
 import { SubscriptionsTable } from "../schema/subscriptions.schema.js";
 import { DunningPolicy } from "../state-machines/subscription.js";
 import { getNextBillingDate } from "../utils/interval_util.js";
-import { BillingHelper} from "../workers/billing.worker.js";
+import { markPaidByCard } from "../invoices/receipts.js";
 import { BillingHandler } from "../rails/billing-handler.js";
 
 export async function getRemainingCredits(subId: string, planId: string) {
@@ -173,7 +173,7 @@ export async function handlePayments(
     });
 
     if (billResult.status === "paid") {
-      await BillingHelper.markInvoiceAsPaid(invoiceId, `${charge}`);
+      await markPaidByCard(invoiceId, charge);
     } else if (billResult.status === "failed") {
       await handleFailedPlanChangeCharge(sub.id, invoiceId);
     }

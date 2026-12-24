@@ -17,10 +17,15 @@ import { SubscriptionsTable } from '../../src/schema/subscriptions.schema.js';
 import { InvoicesTable } from '../../src/schema/invoices.schema.js';
 import { MockNombaClient } from '../../src/rails/mock-nomba-client.js';
 import { RailOrchestrator } from '../../src/rails/orchestrator.js';
-import { createCascadeCoordinator } from '../../src/rails/billing-handler-dependencies.js';
+import { createBillingHandler, createCascadeCoordinator } from '../../src/rails/billing-handler-dependencies.js';
+import { emitWebhooks } from '../../src/webhooks/emitter.js';
+import { BillingHelper, BillingService } from '../../src/workers/billing.worker.js';
+import { renewalKey } from '../../src/subscriptions/renewal-key.js';
+import { GlobalLogger } from '../../src/utils/logger.js';
 
 const queue = vi.hoisted(() => ({ add: vi.fn(async () => undefined), getJob: vi.fn(async () => undefined) }));
 vi.mock('../../src/queues/billings.queue.js', () => ({ BillingsQueue: queue }));
+vi.mock('bullmq', () => ({ Worker: class {}, Queue: class { add() {} } })); // no worker
 vi.mock('../../src/webhooks/emitter.js', () => ({ emitWebhooks: vi.fn(async () => undefined) }));
 
 const run = Date.now().toString(36);
@@ -38,7 +43,11 @@ beforeAll(async () => {
     last4: '4242', brand: 'visa', exp_month: '12', exp_year: '2030', is_default: true,
   });
 });
-beforeEach(() => vi.restoreAllMocks());
+beforeEach(() => {
+  vi.restoreAllMocks();
+  queue.add.mockClear();
+  vi.mocked(emitWebhooks).mockReset().mockResolvedValue(undefined);
+});
 afterAll(() => pool.end());
 
 type State = 'retrying' | 'va_fallback' | 'ussd_fallback' | 'whatsapp_fallback';
@@ -91,6 +100,49 @@ describe('a part-paid cycle', () => {
     expect([await va.state(), await wa.state()]).toEqual(['va_fallback', 'whatsapp_fallback']);
     expect(message).not.toHaveBeenCalled();
     expect(reminder).not.toHaveBeenCalled();
+  });
+
+  // Part of the money arrives while the card is being charged, and the card then declines.
+  describe.each([
+    ['another try could work', 'insufficient_funds', true],
+    ['the card can never work', 'card_expired', false],
+  ] as const)('that arrives during a charge, when %s', (_name, reason, retryable) => {
+    const declineAfterPartPayment = () =>
+      vi.spyOn(MockNombaClient.prototype, 'chargeCard').mockImplementation(async ({ invoiceId }) => {
+        await db.update(InvoicesTable).set({ amount_paid: '3000' }).where(eq(InvoicesTable.id, invoiceId));
+        return { status: 'failed', reason, retryable, processedAt: '2026-12-24T10:00:00Z' };
+      });
+    const chased = () => ({
+      events: vi.mocked(emitWebhooks).mock.calls.map(([w]) => w.event),
+      jobs: queue.add.mock.calls.length,
+    });
+
+    it('is not chased after a retry', async () => {
+      const charge = declineAfterPartPayment();
+      const email = vi.spyOn(RailOrchestrator.prototype, 'sendPaymentFailedEmail').mockResolvedValue(undefined);
+      const open = vi.spyOn(MockNombaClient.prototype, 'createVirtualAccount');
+      const { sub, inv } = await setup('retrying', '0');
+      await createCascadeCoordinator(mer).processRetry({
+        subscriptionId: sub, invoiceId: inv, amount: 5000, paymentMethodToken: 'tok_good', retryCount: 1,
+      });
+      expect(charge).toHaveBeenCalledTimes(1);
+      expect(chased()).toEqual({ events: [], jobs: 0 });
+      expect(email).not.toHaveBeenCalled();
+      expect(open).not.toHaveBeenCalled();
+    });
+
+    it('is not chased after a renewal', async () => {
+      const charge = declineAfterPartPayment();
+      const { sub } = await setup('retrying', '0');
+      const dueAt = new Date(Date.now() - 3_600_000);
+      await db.update(SubscriptionsTable).set({ state: 'active', next_billing_at: dueAt }).where(eq(SubscriptionsTable.id, sub));
+      await new BillingService(new BillingHelper(), new GlobalLogger('test')).processCharge(
+        { subscriptionId: sub, customerId: cus, planId: pln, merchantId: mer, idemKey: renewalKey(sub, dueAt) },
+        createBillingHandler(mer),
+      );
+      expect(charge).toHaveBeenCalledTimes(1);
+      expect(chased()).toEqual({ events: [], jobs: 0 });
+    });
   });
 
   it('shows and collects only what is still owed', async () => {

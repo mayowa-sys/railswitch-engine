@@ -3,7 +3,15 @@
 // must reach the card once. Requires a migrated Postgres.
 
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
+import request from 'supertest';
+import { randomBytes } from 'node:crypto';
 import { eq } from 'drizzle-orm';
+import { hashApiKey } from '../../src/middleware/api-key.js';
+import { ApiKeysTable } from '../../src/schema/api_keys.schema.js';
+import { AuditLog } from '../../src/schema/audit_log.schema.js';
+import { emitWebhooks } from '../../src/webhooks/emitter.js';
+import { cardReference } from '../../src/rails/nomba-format.js';
+import { renewalKey } from '../../src/subscriptions/renewal-key.js';
 import { db, pool } from '../../src/db/client.js';
 import { MerchantsTable } from '../../src/schema/merchants.schema.js';
 import { CustomersTable } from '../../src/schema/customers.schema.js';
@@ -28,16 +36,19 @@ vi.mock('bullmq', () => ({
 }));
 vi.mock('../../src/webhooks/emitter.js', () => ({ emitWebhooks: vi.fn(async () => undefined) }));
 await import('../../src/workers/billing.worker.js');
+const { app } = await import('../../src/app.js');
 
 const run = Date.now().toString(36);
 const [mer, cus, pln] = ['mer', 'cus', 'pln'].map((p) => `${p}_sched${run}`) as [string, string, string];
 const declined: ChargeResult = {
   status: 'failed', reason: 'insufficient_funds', retryable: true, processedAt: '2026-12-24T10:00:00Z', attemptRef: 'att_1',
 };
+const key = `sk_test_${mer}__${randomBytes(16).toString('base64url')}`;
 let n = 0;
 
 beforeAll(async () => {
   await db.insert(MerchantsTable).values({ id: mer, name: 'S', email: `s+${run}@sched.test`, company: 'S', password_hash: 'x' });
+  await db.insert(ApiKeysTable).values({ merchant_id: mer, key_hash: hashApiKey(key), key_prefix: key.slice(0, 22), type: 'test' });
   await db.insert(CustomersTable).values({ id: cus, merchant_id: mer, email: 'ada@sched.test' });
   await db.insert(PlansTable).values({ id: pln, merchant_id: mer, name: 'Gym', amount: 5000, interval: 'monthly', interval_count: 1 });
   await db.insert(PaymentMethodsTable).values({
@@ -48,6 +59,8 @@ beforeAll(async () => {
 beforeEach(() => {
   vi.restoreAllMocks();
   bull.queued.length = 0;
+  vi.mocked(emitWebhooks).mockReset().mockResolvedValue(undefined);
+  vi.stubEnv('NOMBA_WEBHOOK_SECRET', '');
 });
 afterAll(() => pool.end());
 
@@ -65,7 +78,8 @@ async function setup() {
   const job: Job = { name: 'cascade_retry', data: { subscriptionId: sub, invoiceId: inv, amount: 5000, merchantId: mer, retryCount: 1 } };
   const row = async () => (await db.select().from(SubscriptionsTable).where(eq(SubscriptionsTable.id, sub)))[0]!;
   const nextJob = () => bull.queued.filter((j) => (j as Job).name === 'cascade_retry').at(-1);
-  return { job, row, nextJob };
+  const invoices = () => db.select().from(InvoicesTable).where(eq(InvoicesTable.subscription_id, sub));
+  return { sub, inv, job, row, nextJob, invoices };
 }
 
 describe('a scheduled card retry', () => {
@@ -109,5 +123,44 @@ describe('a scheduled card retry', () => {
     await bull.run(promise);
     expect(charge).toHaveBeenCalledTimes(2);
     expect((await row()).state).toBe('active');
+  });
+});
+
+describe('a card payment confirmed by both the charge and the webhook', () => {
+  /** Nomba's payment_success for a charge, sent before or after the charge answers. */
+  const confirm = (inv: string, merchantTxRef: string) =>
+    request(app).post('/webhooks/nomba').send({
+      event_type: 'payment_success',
+      requestId: `req_${inv}`,
+      data: {
+        order: { orderReference: cardReference(inv, merchantTxRef) },
+        transaction: { type: 'online_checkout', transactionAmount: 50 },
+      },
+    });
+
+  it.each([
+    ['retry', 'before'], ['retry', 'after'], ['renewal', 'before'], ['renewal', 'after'],
+  ] as const)('is counted once (%s, webhook %s the answer)', async (kind, order) => {
+    const { sub, job, row, invoices } = await setup();
+    let toRun = job;
+    if (kind === 'renewal') {
+      const dueAt = new Date(Date.now() - 3_600_000);
+      await db.update(SubscriptionsTable).set({ state: 'active', retry_count: 0, next_billing_at: dueAt }).where(eq(SubscriptionsTable.id, sub));
+      toRun = { name: 'charge', data: { subscriptionId: sub, customerId: cus, planId: pln, merchantId: mer, idemKey: renewalKey(sub, dueAt) } };
+    }
+    const charge = vi.spyOn(MockNombaClient.prototype, 'chargeCard').mockImplementation(async (c) => {
+      if (order === 'before') expect((await confirm(c.invoiceId, c.merchantTxRef)).status).toBe(200);
+      return { status: 'succeeded', chargeId: 'chg_1', amount: 5000, currency: 'NGN', processedAt: '2026-12-24T10:00:00Z' };
+    });
+    await bull.run(toRun);
+    const { invoiceId, merchantTxRef } = charge.mock.calls[0]![0];
+    const invoice = async () => (await invoices()).find((i) => i.id === invoiceId);
+    expect(await invoice()).toMatchObject({ status: 'paid', amount_paid: '5000.00' }); // before any late webhook
+    if (order === 'after') expect((await confirm(invoiceId, merchantTxRef)).status).toBe(200);
+
+    expect(charge).toHaveBeenCalledTimes(1);
+    expect(await invoice()).toMatchObject({ status: 'paid', amount_paid: '5000.00' });
+    expect((await row()).state).toBe('active');
+    expect(vi.mocked(emitWebhooks).mock.calls.map(([w]) => w.event)).toEqual(['charge.succeeded']);
   });
 });

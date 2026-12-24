@@ -362,7 +362,7 @@ export class BillingService {
       // Another job got to this renewal first. No charge was attempted here, so
       // it isn't a failure: drop this job's invoice and tell nobody.
       await db.update(InvoicesTable).set({ status: "void" }).where(eq(InvoicesTable.id, invoice.id));
-    } else {
+    } else if (!result.alreadyHandled) {
       await this.handleFailedPayment(data.subscriptionId, invoice.id, data.merchantId);
     }
   }

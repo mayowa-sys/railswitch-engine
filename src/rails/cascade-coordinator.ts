@@ -6,7 +6,8 @@
 // Each cascade step is driven via BullMQ delayed jobs for proper timing.
 //
 
-import { BillingHandler, type BillingResult } from './billing-handler.js';
+import { BillingHandler, chargeKey, type BillingResult } from './billing-handler.js';
+import { cardReference } from './nomba-format.js';
 import { RailOrchestrator } from './orchestrator.js';
 import { SubscriptionWrapper } from '../wrapper/subscription-wrapper.js';
 import { BillingsQueue } from '../queues/billings.queue.js';
@@ -16,8 +17,9 @@ import type { DunningPolicy, SubscriptionContext } from '../state-machines/subsc
 import { db } from '../db/client.js';
 import { SubscriptionsTable } from '../schema/subscriptions.schema.js';
 import { InvoicesTable } from '../schema/invoices.schema.js';
+import { ProcessedEventsTable } from '../schema/processed_events.schema.js';
 import { DrizzleSubscriptionRepository } from '../db/drizzle-repository.js';
-import { eq } from 'drizzle-orm';
+import { and, eq } from 'drizzle-orm';
 import { dispatchWebhookEvent } from '../webhooks/webhook-dispatcher.js';
 import { emitWebhooks } from '../webhooks/emitter.js';
 import { amountDue, isUnderReview, markPaidByCard } from '../invoices/receipts.js';
@@ -125,7 +127,7 @@ export class CascadeCoordinator {
     // second account or send a failure email.
     if (result.status === 'paid') {
       await markPaidByCard(input.invoiceId, input.amount);
-    } else if (result.status === 'failed') {
+    } else if (result.status === 'failed' && !result.alreadyHandled) {
       await this.handleFailedCharge(input.subscriptionId, input.invoiceId, input.amount, result.context);
     } else if (result.status === 'already_processing') {
       this.logger.info('Retry skipped; subscription is not waiting for a card retry', {
@@ -135,6 +137,37 @@ export class CascadeCoordinator {
     }
 
     return result;
+  }
+
+  /**
+   * Nomba's webhook says a charge was declined. Usually the charge already told us;
+   * this matters when the answer was lost and the subscription is still charging.
+   */
+  async handleDeclineEvent(input: {
+    subscriptionId: string;
+    invoice: typeof InvoicesTable.$inferSelect;
+    /** Nomba's reference for the charge, as we sent it. */
+    reference: string;
+    reason: string;
+    retryable: boolean;
+  }): Promise<void> {
+    const { subscriptionId, invoice, reference, reason, retryable } = input;
+    // Only charges we started have an attempt key, so nothing else can match.
+    const started = await db
+      .select({ key: ProcessedEventsTable.idempotency_key })
+      .from(ProcessedEventsTable)
+      .where(and(eq(ProcessedEventsTable.subscription_id, subscriptionId), eq(ProcessedEventsTable.cached_state, 'charging')));
+    const attemptKey = started
+      .map(({ key }) => key.replace(/:(cycle|retry)$/, ''))
+      .find((key) => cardReference(invoice.id, chargeKey(key)) === reference);
+    if (!attemptKey) {
+      this.logger.warn('Decline reported for a charge we did not start', { subscriptionId, invoiceId: invoice.id });
+      return;
+    }
+
+    const result = await this.billingHandler.recordDecline({ subscriptionId, idempotencyKey: attemptKey, reason, retryable });
+    if (result.alreadyHandled) return;
+    await this.handleFailedCharge(subscriptionId, invoice.id, Number(invoice.amount), result.context);
   }
 
   /**

@@ -42,6 +42,16 @@ describe('RealNombaClient.chargeCard', () => {
     });
   });
 
+  it.each([
+    ['51', 'Insufficient Funds', 'insufficient_funds', true],
+    ['51', undefined, 'insufficient_funds', true],
+    ['54', 'Expired Card', 'card_expired', false],
+    ['91', 'Issuer or switch inoperative', 'bank_unavailable', true],
+    ['05', 'Do not honor', 'unknown', false],
+  ])('understands response code %s (%s)', async (responseCode, message, reason, retryable) => {
+    expect(await charge({ status: false, responseCode, message })).toMatchObject({ status: 'failed', reason, retryable });
+  });
+
   it("doesn't keep retrying a card that wants a one-time code", async () => {
     expect(await charge({ status: false, otpRequired: true, transactionId: 't' })).toMatchObject({ status: 'failed', retryable: false });
   });

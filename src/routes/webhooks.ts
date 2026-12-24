@@ -11,7 +11,7 @@ import { verifyNombaSignature } from '../webhooks/nomba-signature.js';
 import { GlobalLogger } from '../utils/logger.js';
 import { createCascadeCoordinator } from '../rails/billing-handler-dependencies.js';
 import { BillingsQueue } from '../queues/billings.queue.js';
-import { invoiceIdFrom, nairaToKobo } from '../rails/nomba-format.js';
+import { describeDecline, invoiceIdFrom, nairaToKobo } from '../rails/nomba-format.js';
 import { retryJobId } from '../rails/cascade-coordinator.js';
 import { readPromise, withoutPromise } from '../recovery/promise-to-pay.js';
 import { amountDue, invoicedAmount, recordReceipt } from '../invoices/receipts.js';
@@ -71,11 +71,17 @@ webhooksRouter.post('/nomba', async (req: Request, res: Response) => {
       case 'payment_success': {
         // Route to VA handler if this is a virtual account transfer
         const txnData = (eventData.transaction ?? {}) as Record<string, unknown>;
-        if (txnData.type === 'vact_transfer' || txnData.aliasAccountReference) {
+        if (String(txnData.status ?? 'SUCCESS').toUpperCase() !== 'SUCCESS') {
+          await handlePaymentFailed(eventData, requestId);
+        } else if (txnData.type === 'vact_transfer' || txnData.aliasAccountReference) {
           await handleVAFunded(eventData, requestId);
         } else {
           await handlePaymentSuccess(eventData, requestId);
         }
+        break;
+      }
+      case 'payment_failed': {
+        await handlePaymentFailed(eventData, requestId);
         break;
       }
       case 'virtual_account.funded': {
@@ -131,6 +137,39 @@ async function reportShortPayment(
     data: { subscription_id: subscription.id, invoice_id: invoice.id, ...amounts },
     merchant_id: subscription.merchant_id,
   });
+}
+
+/** A card charge was declined. Continues recovery if the charge itself never told us. */
+async function handlePaymentFailed(eventData: Record<string, unknown>, requestId: string) {
+  const transaction = (eventData.transaction ?? {}) as Record<string, unknown>;
+  const reference = String(((eventData.order ?? {}) as Record<string, unknown>).orderReference ?? '');
+  // A transfer that failed changes nothing: the customer can still send another.
+  if (transaction.type === 'vact_transfer' || !reference) {
+    logger.warn('Payment failed; no card charge to follow up', { requestId, type: transaction.type });
+    return;
+  }
+
+  const [found] = await db
+    .select({ invoice: InvoicesTable, subscription: SubscriptionsTable })
+    .from(InvoicesTable)
+    .innerJoin(SubscriptionsTable, eq(SubscriptionsTable.id, InvoicesTable.subscription_id))
+    .where(eq(InvoicesTable.id, invoiceIdFrom(reference)))
+    .limit(1);
+  if (!found) {
+    logger.warn('payment_failed: no matching invoice', { requestId });
+    return;
+  }
+  const { invoice, subscription } = found;
+
+  if (subscription.state === 'charging' && subscription.current_invoice_id === invoice.id) {
+    await createCascadeCoordinator(subscription.merchant_id).handleDeclineEvent({
+      subscriptionId: subscription.id,
+      invoice,
+      reference,
+      ...describeDecline(transaction.responseCode, transaction.responseCodeMessage ?? transaction.responseMessage ?? transaction.message),
+    });
+  }
+  await recordProcessed(requestId, subscription);
 }
 
 async function handlePaymentSuccess(
@@ -190,71 +229,6 @@ async function handlePaymentSuccess(
   const merchantData = (eventData.merchant ?? {}) as Record<string, unknown>;
   const transaction = (eventData.transaction ?? {}) as Record<string, unknown>;
   const amount = receivedKobo(transaction) ?? Number(merchantData.amount ?? eventData.amount ?? invoice?.amount ?? 0);
-  const txStatus = (transaction.status ?? 'SUCCESS') as string;
-
-  if (txStatus !== 'SUCCESS' && txStatus !== 'success') {
-    // Card charge failed — transition to charging first, then fire CHARGE_FAILED
-    const responseCode = (transaction.responseCode ?? transaction.code ?? '') as string;
-    const message = (transaction.message ?? transaction.responseMessage ?? 'Payment failed') as string;
-    const retryable = ['insufficient_funds', 'network_error', 'limit_exceeded', '51', '52', '54', '61', '91'].includes(responseCode);
-
-    // Ensure we have an invoice — FK on current_invoice_id requires it
-    if (!invoice) {
-      const amount = Number(eventData.amount ?? 0);
-      const [newInvoice] = await db.insert(InvoicesTable).values({
-        merchant_id: subscription.merchant_id,
-        subscription_id: subscription.id,
-        amount: String(amount || 0),
-        currency: 'NGN',
-        status: 'open',
-        due_date: new Date(),
-      }).returning();
-      invoice = newInvoice;
-    }
-
-    // Step 1: Move subscription to charging state (if not already there)
-    if (subscription.state === 'active') {
-      await wrapper.processEvent({
-        subscriptionId: subscription.id,
-        event: { type: 'CYCLE_BOUNDARY_REACHED', invoiceId: invoice.id },
-        idempotencyKey: `webhook:cycle:${requestId}`,
-      }).catch(err => logger.warn('Failed to transition to charging', err as Error));
-    }
-
-    // Step 2: Fire CHARGE_FAILED to trigger cascade
-    const failResult = await wrapper.processEvent({
-      subscriptionId: subscription.id,
-      event: {
-        type: 'CHARGE_FAILED',
-        reason: message,
-        retryable,
-      },
-      idempotencyKey: `webhook:payment_failed:${requestId}`,
-    }).catch(err => {
-      logger.error('Failed to process charge failure', err as Error);
-      return null;
-    });
-
-    if (failResult && !failResult.cached) {
-      logger.info('Charge failed via webhook, cascade initiated', {
-        subscriptionId: subscription.id,
-        reason: message,
-        retryable,
-        newState: failResult.state,
-      });
-
-      if (failResult.state === 'va_fallback') {
-        await createCascadeCoordinator(subscription.merchant_id).initiateVAFallback(
-          subscription.id,
-          invoice.id,
-          Number(invoice.amount),
-          subscription.merchant_id,
-        );
-      }
-    }
-    await recordProcessed(requestId, subscription);
-    return;
-  }
 
   if (invoice) {
     ({ invoice } = await recordReceipt(invoice, subscription, { requestId, amount, unlessPaid: true }));

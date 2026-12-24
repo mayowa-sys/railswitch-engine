@@ -17,7 +17,12 @@ export interface BillingResult {
   state: string;
   context: SubscriptionContext;
   reason?: string;
+  /** The decline changed nothing: Nomba's webhook reported it first, or the customer cancelled. */
+  alreadyHandled?: boolean;
 }
+
+/** The key sent with a charge. Nomba's reference for the charge is made from it. */
+export const chargeKey = (attemptKey: string): string => `${attemptKey}:charge`;
 
 export class BillingHandler {
   constructor(
@@ -75,7 +80,7 @@ export class BillingHandler {
           paymentMethodToken,
           amount,
           invoiceId,
-          idempotencyKey: `${idempotencyKey}:charge`,
+          idempotencyKey: chargeKey(idempotencyKey),
         })
       : { status: 'succeeded' as const, chargeId: `credit:${idempotencyKey}` };
 
@@ -88,15 +93,28 @@ export class BillingHandler {
       return { status: 'paid', state: result.state, context: result.context };
     }
 
+    return this.recordDecline({
+      subscriptionId,
+      idempotencyKey,
+      reason: chargeResult.reason,
+      retryable: chargeResult.retryable,
+    });
+  }
+
+  /** A declined charge can be reported by the charge itself and by Nomba's webhook. The first one counts. */
+  async recordDecline(input: {
+    subscriptionId: string;
+    /** The key of the attempt that was declined. */
+    idempotencyKey: string;
+    reason: string;
+    retryable: boolean;
+  }): Promise<BillingResult> {
+    const { subscriptionId, idempotencyKey, reason, retryable } = input;
     const result = await this.wrapper.processEvent({
       subscriptionId,
-      event: {
-        type: 'CHARGE_FAILED',
-        reason: chargeResult.reason,
-        retryable: chargeResult.retryable,
-      },
+      event: { type: 'CHARGE_FAILED', reason, retryable },
       idempotencyKey: `${idempotencyKey}:failed`,
     });
-    return { status: 'failed', state: result.state, context: result.context, reason: chargeResult.reason };
+    return { status: 'failed', state: result.state, context: result.context, reason, alreadyHandled: !result.transitioned };
   }
 }

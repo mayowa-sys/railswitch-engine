@@ -89,15 +89,15 @@ export class SubscriptionWrapper {
     const { subscriptionId, event, idempotencyKey } = input;
 
     return this.repo.withTransaction(async (tx) => {
-      // 1. Idempotency check
+      // 1. Load with row lock. A second copy of an event waits here for the first.
+      const row = await this.repo.loadForUpdate(tx, subscriptionId);
+
+      // 2. Idempotency check, after the lock so that second copy sees the result
       const cached = await this.repo.findProcessedEvent(tx, subscriptionId, idempotencyKey);
       if (cached) {
         this.logger.info('idempotent replay', { subscriptionId, idempotencyKey });
         return { state: cached.state, context: cached.context, cached: true, transitioned: false };
       }
-
-      // 2. Load with row lock
-      const row = await this.repo.loadForUpdate(tx, subscriptionId);
 
       // 3. Hydrate actor at the row's current state + context
       const actor = createActor(subscriptionMachine, {

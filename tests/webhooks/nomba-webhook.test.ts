@@ -144,9 +144,8 @@ describe('Nomba webhook replays', () => {
   it.each(['charging', 'va_fallback'] as const)('tells the merchant once when copies arrive together (%s)', async (state) => {
     const { event, status } = await setup(state);
     const copies = await Promise.all([1, 2, 3, 4].map(() => post(event, signed(event))));
-    // A copy that loses the race may be rolled back with a 500. Nomba resends it,
-    // and by then it is recognised as a repeat.
-    expect(copies.map((r) => r.status)).toContain(200);
+    // The losers wait for the winner, then see that the work is done.
+    expect(copies.map((r) => r.status)).toEqual([200, 200, 200, 200]);
     expect((await post(event, signed(event))).body).toEqual({ status: 'ok', deduplicated: true });
     expect(await status()).toEqual({ state: 'active', invoice: 'paid' });
     expect(emitWebhooks).toHaveBeenCalledTimes(1);

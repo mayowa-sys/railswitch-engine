@@ -266,24 +266,15 @@ describe('SubscriptionWrapper.processEvent', () => {
       expect(repo.loadCount).toBe(2);
     });
 
-    it('skips the row lock on idempotent replay (cache hit short-circuits)', async () => {
+    it('looks for a repeat only once it holds the lock, so a copy that waited sees the result', async () => {
       const { repo, wrapper } = makeWrapper();
       repo.seed('sub_1', { state: 'pending', context: makeContext(), version: 1 });
+      const lock = vi.spyOn(repo, 'loadForUpdate');
+      const lookup = vi.spyOn(repo, 'findProcessedEvent');
 
-      await wrapper.processEvent({
-        subscriptionId: 'sub_1',
-        event: { type: 'START_TRIAL' },
-        idempotencyKey: 'evt_replay',
-      });
-      expect(repo.loadCount).toBe(1);
+      await wrapper.processEvent({ subscriptionId: 'sub_1', event: { type: 'START_TRIAL' }, idempotencyKey: 'evt_order' });
 
-      await wrapper.processEvent({
-        subscriptionId: 'sub_1',
-        event: { type: 'START_TRIAL' },
-        idempotencyKey: 'evt_replay',
-      });
-      // No additional load — cache hit returned before loadForUpdate
-      expect(repo.loadCount).toBe(1);
+      expect(lock.mock.invocationCallOrder[0]).toBeLessThan(lookup.mock.invocationCallOrder[0]!);
     });
   });
 });

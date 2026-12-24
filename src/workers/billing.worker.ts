@@ -265,7 +265,7 @@ export class BillingService {
           charging_since: since.toISOString(),
         },
         merchant_id: merchantId,
-      }).catch((err) => this.logger.error("Failed to emit charge.unconfirmed", err as Error, { subscriptionId: id }));
+      });
     }
   }
 
@@ -503,7 +503,7 @@ export class BillingService {
 
     // Tell the merchant's endpoints now, not only after the first retry fails
     // an hour later, so a customer-facing service (messages, a voice agent) can
-    // act while the failure is fresh. Signed per endpoint, as in the cascade.
+    // act while the failure is fresh.
     await emitWebhooks({
       event: 'payment.failed',
       data: {
@@ -514,7 +514,7 @@ export class BillingService {
         failure_reason: subscription.last_failure_reason,
       },
       merchant_id: merchantId,
-    }).catch(() => undefined);
+    });
 
     // Schedule cascade coordinator to handle the failure
     if (BillingsQueue) {

@@ -85,6 +85,14 @@ export async function runAsTenant<T>(merchantId: string, fn: () => Promise<T>): 
 }
 
 /**
+ * Run `fn` outside the current tenant scope. For work that outlives a request:
+ * by then the request's connection may be serving another merchant.
+ */
+export function runAsSystem<T>(fn: () => Promise<T>): Promise<T> {
+  return tenantStorage.exit(fn);
+}
+
+/**
  * Express-style variant of runAsTenant: the connection stays pinned until
  * the response has finished (or the socket closed), so async route handlers
  * that outlive `next()` still run inside the tenant scope.

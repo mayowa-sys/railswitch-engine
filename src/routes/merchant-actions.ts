@@ -13,7 +13,7 @@ import { DrizzleSubscriptionRepository } from '../db/drizzle-repository.js';
 import { SubscriptionWrapper } from '../wrapper/subscription-wrapper.js';
 import { getOrchestrator } from '../rails/billing-handler-dependencies.js';
 import { isAwaitingPayment } from '../rails/cascade-coordinator.js';
-import { dispatchWebhookEvent } from '../webhooks/webhook-dispatcher.js';
+import { emitWebhooks } from '../webhooks/emitter.js';
 import { amountDue } from '../invoices/receipts.js';
 import { GlobalLogger } from '../utils/logger.js';
 import type { DunningPolicy } from '../state-machines/subscription.js';
@@ -100,9 +100,10 @@ merchantActionsRouter.post('/:id/mark-recovered', async (req: Request, res: Resp
     });
 
     // Fire webhook
-    await dispatchWebhookEvent(merchantId, 'cascade.recovered', {
-      subscriptionId: sub.id,
-      reason: reason ?? 'Manual recovery',
+    await emitWebhooks({
+      event: 'cascade.recovered',
+      data: { subscriptionId: sub.id, reason: reason ?? 'Manual recovery' },
+      merchant_id: merchantId,
     });
 
     // Send recovery email
@@ -219,10 +220,10 @@ merchantActionsRouter.post('/:id/override-state', async (req: Request, res: Resp
       });
     }
 
-    await dispatchWebhookEvent(merchantId, `subscription.${state}` as any, {
-      subscriptionId: sub.id,
-      previousState: sub.state,
-      reason: reason ?? `Manual override`,
+    await emitWebhooks({
+      event: `subscription.${state}`,
+      data: { subscriptionId: sub.id, previousState: sub.state, reason: reason ?? 'Manual override' },
+      merchant_id: merchantId,
     });
 
     res.json({ success: true, message: `Subscription overridden to ${state}` });

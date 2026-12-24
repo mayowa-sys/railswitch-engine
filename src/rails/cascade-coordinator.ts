@@ -20,7 +20,6 @@ import { InvoicesTable } from '../schema/invoices.schema.js';
 import { ProcessedEventsTable } from '../schema/processed_events.schema.js';
 import { DrizzleSubscriptionRepository } from '../db/drizzle-repository.js';
 import { and, eq } from 'drizzle-orm';
-import { dispatchWebhookEvent } from '../webhooks/webhook-dispatcher.js';
 import { emitWebhooks } from '../webhooks/emitter.js';
 import { amountDue, isUnderReview, markPaidByCard } from '../invoices/receipts.js';
 import { retryKey } from '../subscriptions/renewal-key.js';
@@ -202,17 +201,29 @@ export class CascadeCoordinator {
 
     if (sub.state === 'retrying') {
       await this.scheduleRetry(subscriptionId, invoiceId, amount, sub.retry_count, policy, sub.merchant_id);
-      await dispatchWebhookEvent(sub.merchant_id, 'cascade.retrying', { subscriptionId, invoiceId, retryCount: sub.retry_count });
+      await emitWebhooks({
+        event: 'cascade.retrying',
+        data: { subscriptionId, invoiceId, retryCount: sub.retry_count },
+        merchant_id: sub.merchant_id,
+      });
     } else if (sub.state === 'va_fallback') {
-      await this.initiateVAFallback(subscriptionId, invoiceId, amount, sub.merchant_id);
-      await dispatchWebhookEvent(sub.merchant_id, 'cascade.va_fallback', { subscriptionId, invoiceId });
+      const announced = await this.initiateVAFallback(subscriptionId, invoiceId, amount, sub.merchant_id);
+      if (!announced) {
+        await emitWebhooks({
+          event: 'cascade.va_fallback',
+          data: { subscriptionId, invoiceId },
+          merchant_id: sub.merchant_id,
+        });
+      }
     } else if (sub.state === 'whatsapp_fallback') {
       await this.initiateWhatsAppFallback(subscriptionId, invoiceId);
-      await dispatchWebhookEvent(sub.merchant_id, 'cascade.whatsapp_fallback', { subscriptionId, invoiceId });
+      await emitWebhooks({
+        event: 'cascade.whatsapp_fallback',
+        data: { subscriptionId, invoiceId },
+        merchant_id: sub.merchant_id,
+      });
     }
 
-    // Signed with each endpoint's own secret, so receivers (such as a customer
-    // messaging or voice service) can act on it safely.
     await emitWebhooks({
       event: 'payment.failed',
       data: {
@@ -223,7 +234,7 @@ export class CascadeCoordinator {
         failure_reason: sub.last_failure_reason,
       },
       merchant_id: sub.merchant_id,
-    }).catch((err) => this.logger.error('Failed to emit payment.failed', err as Error, { subscriptionId }));
+    });
     await this.orchestrator.sendPaymentFailedEmail({
       customerId: sub.customer_id,
       merchantId: sub.merchant_id,
@@ -280,6 +291,7 @@ export class CascadeCoordinator {
 
   /**
    * Transition to VA fallback: create a one-time Virtual Account.
+   * Returns true if an account was opened and the merchant told about it.
    */
   async initiateVAFallback(
     subscriptionId: string,
@@ -305,7 +317,7 @@ export class CascadeCoordinator {
         subscriptionId,
         state: sub?.state,
       });
-      return;
+      return false;
     }
 
     try {
@@ -347,17 +359,17 @@ export class CascadeCoordinator {
         accountNumber: va.accountNumber,
       });
 
-      await dispatchWebhookEvent(sub.merchant_id, 'cascade.va_fallback', {
-        subscriptionId,
-        invoiceId,
-        vaAccountNumber: va.accountNumber,
-        bankName: 'Nomba',
-        expiresAt: va.expiresAt,
+      await emitWebhooks({
+        event: 'cascade.va_fallback',
+        data: { subscriptionId, invoiceId, vaAccountNumber: va.accountNumber, bankName: 'Nomba', expiresAt: va.expiresAt },
+        merchant_id: sub.merchant_id,
       });
+      return true;
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
       this.logger.error('VA creation failed', err as Error, { subscriptionId });
       console.error(`[CASCADE-COORDINATOR] VA creation failed for ${subscriptionId}: ${message}`, err);
+      return false;
     }
   }
 
@@ -476,7 +488,7 @@ export class CascadeCoordinator {
 
       this.logger.info('Subscription moved to past_due', { subscriptionId });
 
-      await dispatchWebhookEvent(merchantId, 'cascade.past_due', { subscriptionId });
+      await emitWebhooks({ event: 'cascade.past_due', data: { subscriptionId }, merchant_id: merchantId });
 
       // Send dunning reminder email
       const [sub] = await db.select().from(SubscriptionsTable).where(eq(SubscriptionsTable.id, subscriptionId)).limit(1);

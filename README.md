@@ -19,7 +19,7 @@ TypeScript · Node.js 20 · Express · XState v5 · PostgreSQL 16 (row-level sec
 | **Tenant isolation** that doesn't depend on every query remembering `WHERE merchant_id = …` | Postgres row-level security, actually enforced: each API request pins one connection that switches to an unprivileged role and sets the tenant ([src/db/client.ts](src/db/client.ts)). [Tests](tests/tenants/rls-enforcement.test.ts) prove cross-tenant reads, writes, updates, deletes and concurrent scopes are blocked by the database itself. |
 | **Recovering revenue**, not just reporting failure | A [cascade coordinator](src/rails/cascade-coordinator.ts) escalates across rails; a [pure retry-timing function](src/rails/retry-timing.ts) applies exponential backoff with jitter, snaps to Nigerian payday windows (25th–30th) and the 10:00–14:00 WAT liquidity window. |
 | **LLM-written customer messages** that can't embarrass a merchant | Gemini personalises dunning copy behind deterministic [guardrails](src/ai/dunning-checks.ts) (exact amount, exact account number, no threats, first name only, no card-like numbers). Anything that fails falls back to the merchant's template. An [eval harness](evals/dunning/README.md) scores the live model on a golden set, including a prompt-injection case. |
-| **Merchant integrations** | HMAC-signed outbound webhooks with delivery logs and replay ([dispatcher](src/webhooks/webhook-dispatcher.ts)); HMAC-verified inbound provider webhooks. |
+| **Merchant integrations** | Outbound webhooks signed with each endpoint's own secret, with retries, a delivery log and replay ([emitter](src/webhooks/emitter.ts)); HMAC-verified inbound provider webhooks. |
 
 ## Architecture
 
@@ -64,7 +64,7 @@ All `/v1` endpoints except register/login require `Authorization: Bearer sk_…`
 | Catalogue | `/v1/plans`, `/v1/customers`, `/v1/payment-methods` |
 | Billing | `/v1/subscriptions` (create, pause, resume, cancel, plan-change preview), `/v1/invoices` (+ PDF) |
 | Recovery ops | `/v1/actions/:id/{retry, fallback, send-reminder, mark-recovered, refund}` |
-| Webhooks | `/v1/webhooks/endpoints`, `/v1/webhooks/deliveries` (+ replay), `/v1/webhooks/events`. Two events need a person: `payment.short` (less money arrived than was billed) and `charge.unconfirmed` (a card charge got no answer; check it with Nomba) |
+| Webhooks | `/v1/webhooks/endpoints`, `/v1/webhooks/deliveries` (+ replay), `/v1/webhooks/events`. The `RailSwitch-Signature` header is the hex HMAC-SHA256 of the raw body, keyed with the endpoint's secret. Two events need a person: `payment.short` (less money arrived than was billed) and `charge.unconfirmed` (a card charge got no answer; check it with Nomba) |
 | AI | `/v1/ai/dunning-preview`, `/v1/ai/retry-recommendation`, `/v1/ai/churn` |
 | Customer portal | `POST /v1/portal/customers/:id/portal-link`; signed-token `/v1/portal/subscription/*` |
 | Provider ingress | `POST /webhooks/nomba` |
@@ -109,7 +109,7 @@ src/
   rails/            Orchestrator, cascade coordinator, retry timing, Nomba clients, notification rails
   workers/ queues/  BullMQ billing worker
   proration/        Plan change, pause, resume
-  webhooks/         Outbound webhook signing and dispatch
+  webhooks/         Outbound webhooks: signing, delivery, retries
   ai/               Gemini client, dunning generator + guardrails, retry model, churn scoring
   db/ middleware/   Tenant-scoped connections, API-key auth, RLS context
   routes/           /v1 HTTP API

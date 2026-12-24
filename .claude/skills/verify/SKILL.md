@@ -12,7 +12,7 @@ description: Prove a change to the engine works, end to end. Use after changing 
 
 It needs Docker running. It creates a throwaway `railswitch_verify` database, uses Redis index 9 and port 3999, runs the mock Nomba client, and cleans up after itself. Your dev data is not touched. The engine log is printed if the smoke test fails.
 
-The smoke test (`smoke.mjs`) starts the real server and follows one failed renewal to recovery: `retrying` → transfer account → `va_fallback` → signed Nomba webhook → `active`. It also checks that a bad key, another merchant's key, a forged signature and a replayed webhook change nothing.
+The smoke test (`smoke.mjs`) starts the real server and follows one failed renewal to recovery: `retrying` → transfer account → `va_fallback` → signed Nomba webhook → `active`. It also checks that a bad key, another merchant's key, an unsigned or forged webhook and a replayed webhook change nothing.
 
 ## After it passes
 

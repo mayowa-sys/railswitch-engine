@@ -22,10 +22,15 @@ async function call(method, path, { auth = key, body, headers = {} } = {}) {
   return { status: res.status, body: await res.json() };
 }
 const recovery = async () => (await call('GET', `/v1/recovery/${id}`)).body;
+// Signs the way Nomba documents it; no secret sends the event unsigned.
 const nomba = (event, secret) => {
-  const body = JSON.stringify(event);
-  const signature = createHmac('sha256', secret).update(body).digest('hex');
-  return call('POST', '/webhooks/nomba', { auth: null, body, headers: { 'nomba-signature': signature } });
+  const { merchant: m, transaction: t } = event.data;
+  const at = new Date().toISOString();
+  const text = [event.event_type, event.requestId, m.userId, m.walletId, t.transactionId, t.type, t.time, t.responseCode, at].join(':');
+  const headers = secret
+    ? { 'nomba-signature': createHmac('sha256', secret).update(text).digest('base64'), 'nomba-timestamp': at }
+    : {};
+  return call('POST', '/webhooks/nomba', { auth: null, body: JSON.stringify(event), headers });
 };
 async function check(name, fn) {
   try {
@@ -75,11 +80,18 @@ await check('a transfer account opens', async () => {
 });
 
 const funded = {
-  event_type: 'virtual_account.funded',
+  event_type: 'payment_success',
   requestId: `verify-${randomUUID()}`,
-  data: { accountRef: owed.invoice_id, amount: 500_000 },
+  data: {
+    merchant: { userId: 'u1', walletId: 'w1' },
+    transaction: {
+      transactionId: 'verify', type: 'vact_transfer', time: new Date().toISOString(), responseCode: '',
+      aliasAccountReference: owed.invoice_id,
+    },
+  },
 };
-await check('a forged payment webhook changes nothing', async () => {
+await check('an unsigned or forged payment webhook changes nothing', async () => {
+  assert.equal((await nomba(funded)).status, 401);
   assert.equal((await nomba(funded, 'wrong-secret')).status, 401);
   assert.equal((await recovery()).state, 'va_fallback');
 });
@@ -89,7 +101,7 @@ await check('a signed payment recovers the subscription', async () => {
 });
 await check('replaying the payment changes nothing', async () => {
   const before = await recovery();
-  assert.equal((await nomba(funded, process.env.NOMBA_WEBHOOK_SECRET)).status, 200);
+  assert.equal((await nomba(funded, process.env.NOMBA_WEBHOOK_SECRET)).body.deduplicated, true);
   assert.deepEqual(await recovery(), before);
 });
 await check("a paid cycle can't be charged again", async () => {

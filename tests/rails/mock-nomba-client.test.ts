@@ -10,6 +10,7 @@ function chargeOpts(overrides: Partial<ChargeCardOptions> = {}): ChargeCardOptio
     amount: 5000,
     currency: 'NGN',
     customerId: 'cus_test',
+    invoiceId: 'inv_1',
     merchantTxRef: 'sub_1:cycle_1:attempt_1',
     ...overrides,
   };

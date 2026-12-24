@@ -11,7 +11,7 @@ Use the `verify` skill before calling any change done. It runs what CI runs, the
 
 ## Things that will bite you
 
-- **Money is in kobo** in the database and events. Only `/v1/recovery` responses use naira, and those fields end in `_naira`.
+- **Money is in kobo** in the database and events. Only `/v1/recovery` responses use naira, and those fields end in `_naira`. Nomba also uses naira, so convert only through `src/rails/nomba-format.ts`. Customer messages must show naira too.
 - **Change subscription state only through `SubscriptionWrapper`.** It holds the row lock, version check, idempotency record and audit entry.
 - **`db` has two scopes.** Inside a `/v1` request it is limited to one merchant. In workers and provider webhooks it sees every merchant, so filter by merchant yourself.
 - **An idempotency key must name the billing cycle**, not just the subscription. Otherwise the next renewal looks like a repeat.

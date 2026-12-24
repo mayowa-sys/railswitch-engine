@@ -14,6 +14,7 @@ import { SubscriptionsTable } from '../../src/schema/subscriptions.schema.js';
 import { InvoicesTable } from '../../src/schema/invoices.schema.js';
 import { ProcessedEventsTable } from '../../src/schema/processed_events.schema.js';
 import { emitWebhooks } from '../../src/webhooks/emitter.js';
+import { accountReference, cardReference } from '../../src/rails/nomba-format.js';
 import { MockNombaClient } from '../../src/rails/mock-nomba-client.js';
 import { RailOrchestrator } from '../../src/rails/orchestrator.js';
 import { BillingHandler } from '../../src/rails/billing-handler.js';
@@ -59,13 +60,15 @@ async function setup(state: State) {
     event_type: 'payment_success',
     requestId: `req_${sub}`,
     data: {
-      merchant: { userId: 'u1', walletId: 'w1', ...(transfer ? {} : { merchantTxRef: inv, amount: 5000 }) },
+      merchant: { userId: 'u1', walletId: 'w1' },
+      ...(transfer ? {} : { order: { orderReference: cardReference(inv, 'attempt-1') } }),
       transaction: {
         transactionId: `txn_${sub}`,
         type: transfer ? 'vact_transfer' : 'online_checkout',
         time: '2026-12-24T10:00:00Z',
         responseCode: '',
-        ...(transfer ? { aliasAccountReference: inv } : {}),
+        transactionAmount: 50, // naira
+        ...(transfer ? { aliasAccountReference: accountReference(inv) } : {}),
       },
     },
   };
@@ -109,9 +112,11 @@ describe('Nomba webhook signature', () => {
   });
 
   it("accepts Nomba's documented signature", async () => {
-    const { event, status } = await setup('va_fallback');
+    const { event, status, inv } = await setup('va_fallback');
     expect((await post(event, signed(event))).status).toBe(200);
     expect(await status()).toEqual({ state: 'active', invoice: 'paid' });
+    const [paid] = await db.select().from(InvoicesTable).where(eq(InvoicesTable.id, inv));
+    expect(Number(paid?.amount_paid)).toBe(5000); // ₦50 in kobo
   });
 
   it('refuses everything in production when no secret is configured', async () => {
@@ -164,7 +169,8 @@ describe('a card payment confirmed late', () => {
   const cardEvent = (event: Event, inv: string) => ({
     ...event,
     data: {
-      merchant: { ...event.data.merchant, merchantTxRef: inv, amount: 5000 },
+      merchant: event.data.merchant,
+      order: { orderReference: cardReference(inv, 'attempt-1') },
       transaction: { ...event.data.transaction, type: 'online_checkout', aliasAccountReference: undefined },
     },
   }) as Event;

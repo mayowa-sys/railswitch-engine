@@ -86,7 +86,7 @@ const funded = {
     merchant: { userId: 'u1', walletId: 'w1' },
     transaction: {
       transactionId: 'verify', type: 'vact_transfer', time: new Date().toISOString(), responseCode: '',
-      aliasAccountReference: owed.invoice_id,
+      transactionAmount: 5000, aliasAccountReference: `railswitch_${owed.invoice_id}`,
     },
   },
 };

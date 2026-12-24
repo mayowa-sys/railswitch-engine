@@ -9,8 +9,9 @@ import { eq } from 'drizzle-orm';
 import { emitWebhooks } from '../webhooks/emitter.js';
 import { verifyNombaSignature } from '../webhooks/nomba-signature.js';
 import { GlobalLogger } from '../utils/logger.js';
-import { createCascadeCoordinator, getOrchestrator } from '../rails/billing-handler-dependencies.js';
+import { createCascadeCoordinator } from '../rails/billing-handler-dependencies.js';
 import { BillingsQueue } from '../queues/billings.queue.js';
+import { invoiceIdFrom, nairaToKobo } from '../rails/nomba-format.js';
 import { retryJobId } from '../rails/cascade-coordinator.js';
 import { readPromise, withoutPromise } from '../recovery/promise-to-pay.js';
 
@@ -100,12 +101,22 @@ webhooksRouter.post('/nomba', async (req: Request, res: Response) => {
   }
 });
 
+/** What Nomba says arrived, in kobo. Undefined if the event doesn't say. */
+function receivedKobo(transaction: Record<string, unknown>): number | undefined {
+  const naira = Number(transaction.transactionAmount ?? NaN);
+  return Number.isFinite(naira) ? nairaToKobo(naira) : undefined;
+}
+
 async function handlePaymentSuccess(
   eventData: Record<string, unknown>,
   requestId: string,
 ) {
   const merchant = (eventData.merchant ?? eventData) as Record<string, unknown>;
-  const merchantTxRef = (merchant.merchantTxRef ?? merchant.orderReference ?? '') as string;
+  const order = (eventData.order ?? {}) as Record<string, unknown>;
+  // Nomba sends our reference as data.order.orderReference. The others are older test formats.
+  const merchantTxRef = invoiceIdFrom(
+    String(order.orderReference ?? merchant.merchantTxRef ?? merchant.orderReference ?? ''),
+  );
 
   if (!merchantTxRef) {
     logger.warn('payment_success without merchantTxRef', { requestId });
@@ -151,8 +162,8 @@ async function handlePaymentSuccess(
   const wrapper = new SubscriptionWrapper({ repo });
 
   const merchantData = (eventData.merchant ?? {}) as Record<string, unknown>;
-  const amount = Number(merchantData.amount ?? eventData.amount ?? invoice?.amount ?? 990000);
   const transaction = (eventData.transaction ?? {}) as Record<string, unknown>;
+  const amount = receivedKobo(transaction) ?? Number(merchantData.amount ?? eventData.amount ?? invoice?.amount ?? 0);
   const txStatus = (transaction.status ?? 'SUCCESS') as string;
 
   if (txStatus !== 'SUCCESS' && txStatus !== 'success') {
@@ -207,38 +218,12 @@ async function handlePaymentSuccess(
       });
 
       if (failResult.state === 'va_fallback') {
-        try {
-          // Direct Nomba VA creation (bypasses orchestrator which has a parsing issue)
-          const url = `${process.env.NOMBA_BASE_URL || 'https://api.nomba.com'}/v1/accounts/virtual/${process.env.NOMBA_SUB_ACCOUNT_ID || ''}`;
-          const authResp = await fetch(`${process.env.NOMBA_BASE_URL || 'https://api.nomba.com'}/v1/auth/token/issue`, {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json', accountId: process.env.NOMBA_ACCOUNT_ID || 'f666ef9b-888e-4799-85ce-acb505b28023' },
-            body: JSON.stringify({ grant_type: 'client_credentials', client_id: process.env.NOMBA_CLIENT_ID, client_secret: process.env.NOMBA_CLIENT_SECRET }),
-          });
-          const authData = await authResp.json();
-          const token = (authData as any).data?.access_token;
-
-          if (token) {
-            const invoiceId = invoice?.id ?? failResult.context?.currentInvoiceId ?? '';
-            const vaResp = await fetch(url, {
-              method: 'POST',
-              headers: { 'Content-Type': 'application/json', 'Authorization': `Bearer ${token}`, accountId: process.env.NOMBA_ACCOUNT_ID || '' },
-              body: JSON.stringify({ accountName: 'Subscriber', accountRef: invoiceId, amount: 990000, expiryDate: new Date(Date.now() + 7*86400000).toISOString().split('T')[0] }),
-            });
-            const vaData = await vaResp.json();
-            const accountNumber = (vaData as any)?.data?.bankAccountNumber;
-            if (accountNumber) {
-              await wrapper.processEvent({
-                subscriptionId: subscription.id,
-                event: { type: 'VA_CREATED', vaId: accountNumber, expiresAt: new Date(Date.now() + 7*86400000).toISOString() },
-                idempotencyKey: `webhook:direct_va:${invoiceId}`,
-              });
-              logger.info('VA created via direct Nomba call', { subscriptionId: subscription.id, accountNumber });
-            }
-          }
-        } catch (vaErr) {
-          logger.warn('Direct VA creation failed', vaErr as Error);
-        }
+        await createCascadeCoordinator(subscription.merchant_id).initiateVAFallback(
+          subscription.id,
+          invoice.id,
+          Number(invoice.amount),
+          subscription.merchant_id,
+        );
       }
     }
     await recordProcessed(requestId, subscription);
@@ -306,7 +291,7 @@ async function handleVAFunded(
   requestId: string,
 ) {
   const transaction = (eventData.transaction ?? {}) as Record<string, unknown>;
-  const accountRef = ((eventData.accountRef ?? transaction.aliasAccountReference ?? '') as string).trim();
+  const accountRef = invoiceIdFrom(String(eventData.accountRef ?? transaction.aliasAccountReference ?? ''));
 
   if (!accountRef) {
     logger.warn('virtual_account.funded without accountRef', { requestId });
@@ -351,7 +336,7 @@ async function handleVAFunded(
   const repo = new DrizzleSubscriptionRepository(db, subscription.merchant_id);
   const wrapper = new SubscriptionWrapper({ repo });
 
-  const amountReceived = Number(eventData.amountReceived ?? eventData.amount ?? invoice.amount);
+  const amountReceived = receivedKobo(transaction) ?? Number(eventData.amountReceived ?? eventData.amount ?? invoice.amount);
   const amountExpected = Number(eventData.amountExpected ?? invoice.amount);
 
   // Handle under/over payment

@@ -42,10 +42,15 @@ export type ChargeResult = ChargeSucceeded | ChargeFailed;
 
 export interface ChargeCardOptions {
   token: string;
+  /** In kobo, like every amount in this interface. */
   amount: number;
   currency: 'NGN';
   customerId: string;
-  /** Unique per (subscription, cycle, retry-attempt). Maps to Nomba's merchantTxRef. */
+  /** Nomba requires it on a saved-card charge. */
+  customerEmail?: string;
+  /** The invoice being paid, so the payment webhook can be matched to it. */
+  invoiceId: string;
+  /** Unique per (subscription, cycle, retry-attempt). */
   merchantTxRef: string;
 }
 

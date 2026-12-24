@@ -34,6 +34,9 @@
 // Any state can transition to `cancelled` on CANCEL_REQUESTED.
 // Recovery from any rail back to `active` happens on the rail's
 // success event (VA_CREDITED, USSD_PAID, WHATSAPP_PAID).
+// A card charge can also be confirmed late, after the cascade has moved on.
+// CHARGE_SUCCEEDED therefore recovers from every state that is still owed money;
+// the caller must check that the payment is for the current invoice.
 //
 // TEST SCENARIOS (separate test file)
 // -----------------------------------
@@ -248,6 +251,7 @@ export const subscriptionMachine = setup({
 
     retrying: {
       on: {
+        CHARGE_SUCCEEDED: { target: 'active', actions: 'resetRetryCount' },
         RETRY_DUE: { target: 'charging' },
         RETRIES_EXHAUSTED: { target: 'va_fallback' },
         TRANSFER_REQUESTED: { target: 'va_fallback' },
@@ -260,6 +264,7 @@ export const subscriptionMachine = setup({
 
     va_fallback: {
       on: {
+        CHARGE_SUCCEEDED: { target: 'active', actions: 'resetRetryCount' },
         VA_CREATED: { actions: 'recordVA' },
         SKIP_CYCLE_REQUESTED: { target: 'paused' },
         VA_CREDITED: {
@@ -277,6 +282,7 @@ export const subscriptionMachine = setup({
 
     ussd_fallback: {
       on: {
+        CHARGE_SUCCEEDED: { target: 'active', actions: 'resetRetryCount' },
         USSD_PAID: {
           target: 'active',
           actions: 'resetRetryCount',
@@ -289,6 +295,7 @@ export const subscriptionMachine = setup({
 
     whatsapp_fallback: {
       on: {
+        CHARGE_SUCCEEDED: { target: 'active', actions: 'resetRetryCount' },
         WHATSAPP_PAID: {
           target: 'active',
           actions: 'resetRetryCount',
@@ -309,6 +316,7 @@ export const subscriptionMachine = setup({
 
     past_due: {
       on: {
+        CHARGE_SUCCEEDED: { target: 'active', actions: 'resetRetryCount' },
         PAYMENT_RECORDED: {
           target: 'active',
           actions: 'resetRetryCount',

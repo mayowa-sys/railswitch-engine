@@ -19,6 +19,7 @@
 // does not perform DB writes — it asks the wrapper (separate, not yet
 // written) to persist the resulting state machine events.
 
+import { koboToNaira } from './nomba-format.js';
 import type { NombaClient } from './nomba-client.js';
 import type { SubscriptionContext } from '../state-machines/subscription.js';
 import { getWhatsAppService } from './whatsapp-service.js';
@@ -46,12 +47,15 @@ const consoleLogger: OrchestratorLogger = {
 export interface OrchestratorDeps {
   nomba: NombaClient;
   logger?: OrchestratorLogger;
+  /** Looks up the email Nomba needs for a card charge. */
+  customerEmail?: (customerId: string) => Promise<string | undefined>;
 }
 
 export interface AttemptChargeInput {
   context: SubscriptionContext;
   paymentMethodToken: string;
   amount: number;
+  invoiceId: string;
   /** Unique per (subscription, cycle, retry-attempt). */
   idempotencyKey: string;
 }
@@ -84,9 +88,11 @@ export interface SendRefundInput {
 export class RailOrchestrator {
   private readonly nomba: NombaClient;
   private readonly logger: OrchestratorLogger;
+  private readonly customerEmail: OrchestratorDeps['customerEmail'];
 
   constructor(deps: OrchestratorDeps) {
     this.nomba = deps.nomba;
+    this.customerEmail = deps.customerEmail;
     this.logger = deps.logger ?? consoleLogger;
   }
 
@@ -106,6 +112,8 @@ export class RailOrchestrator {
       amount: input.amount,
       currency: 'NGN',
       customerId: input.context.customerId,
+      customerEmail: await this.customerEmail?.(input.context.customerId),
+      invoiceId: input.invoiceId,
       merchantTxRef: input.idempotencyKey,
     });
   }
@@ -195,7 +203,7 @@ export class RailOrchestrator {
       to: customer?.phone ?? '2348000000000',
       accountNumber: subscription?.va_id ?? undefined,
       bankName: 'Nomba',
-      amount: invoice ? Number(invoice.amount) : undefined,
+      amount: invoice ? koboToNaira(Number(invoice.amount)) : undefined,
       reference: input.invoiceId,
       paymentLink: portalLink,
       customerName: customer?.name ?? undefined,
@@ -231,7 +239,7 @@ export class RailOrchestrator {
     const msg = paymentFailedEmail({
       customerName: customer.name ?? 'Customer',
       planName: plan.name,
-      amount: input.amount,
+      amount: koboToNaira(input.amount),
       portalLink,
       vaNumber: sub?.va_id ?? undefined,
     });
@@ -251,7 +259,7 @@ export class RailOrchestrator {
 
     if (!customer || !plan) return;
 
-    const msg = paymentRecoveredEmail({ customerName: customer.name ?? 'Customer', planName: plan.name, amount: input.amount });
+    const msg = paymentRecoveredEmail({ customerName: customer.name ?? 'Customer', planName: plan.name, amount: koboToNaira(input.amount) });
     msg.to = customer.email;
     await email.send(msg);
   }
@@ -289,7 +297,7 @@ export class RailOrchestrator {
     const msg = await aiDunningReminderEmail({
       customerName: customer.name ?? 'Customer',
       planName: plan.name,
-      amount: input.amount,
+      amount: koboToNaira(input.amount),
       portalLink,
       dayNumber: input.dayNumber,
     });

@@ -1,4 +1,6 @@
+import { eq } from "drizzle-orm";
 import { db } from "../db/client.js";
+import { CustomersTable } from "../schema/customers.schema.js";
 import { DrizzleSubscriptionRepository } from "../db/drizzle-repository.js";
 import { createLogger } from "../utils/logger.js";
 import { SubscriptionWrapper } from "../wrapper/subscription-wrapper.js";
@@ -35,7 +37,18 @@ let _orchestrator: RailOrchestrator | null = null;
 export function getOrchestrator(): RailOrchestrator {
   if (!_orchestrator) {
     const nomba = createNombaClient();
-    _orchestrator = new RailOrchestrator({ nomba, logger });
+    _orchestrator = new RailOrchestrator({
+      nomba,
+      logger,
+      customerEmail: async (id) => {
+        const [customer] = await db
+          .select({ email: CustomersTable.email })
+          .from(CustomersTable)
+          .where(eq(CustomersTable.id, id))
+          .limit(1);
+        return customer?.email;
+      },
+    });
   }
   return _orchestrator;
 }

@@ -6,8 +6,7 @@
 // the 55-minute mark (tokens are valid for 60 minutes). accountId header
 // required on every request per Nomba docs.
 //
-// Amounts: Nomba uses kobo. This client multiplies our amounts (₦) by 100
-// before sending and divides Nomba amounts by 100 on receipt.
+// Amounts: we use kobo and Nomba uses naira. Convert with nomba-format.ts.
 
 import type {
   NombaClient,
@@ -23,6 +22,7 @@ import type {
 } from './nomba-client.js';
 import { UnsupportedRailError } from './nomba-client.js';
 import { GlobalLogger } from '../utils/logger.js';
+import { accountReference, cardReference, koboToNaira } from './nomba-format.js';
 
 const TOKEN_REFRESH_MARGIN_MS = 55 * 60 * 1000; // refresh at 55 min
 const TOKEN_VALIDITY_MS = 60 * 60 * 1000; // 1 hour
@@ -59,69 +59,72 @@ export class RealNombaClient implements NombaClient {
   // === PUBLIC API ===
 
   async chargeCard(opts: ChargeCardOptions): Promise<ChargeResult> {
-    const body = {
+    if (!opts.customerEmail) throw new Error('Nomba needs the customer email to charge a saved card');
+    const orderReference = cardReference(opts.invoiceId, opts.merchantTxRef);
+    const json = await this.request('POST', '/v1/checkout/tokenized-card-payment', {
       tokenKey: opts.token,
       order: {
-        amount: Math.round(opts.amount * 100),
+        orderReference,
+        amount: koboToNaira(opts.amount),
         currency: opts.currency,
         customerId: opts.customerId,
-        merchantTxRef: opts.merchantTxRef,
+        customerEmail: opts.customerEmail,
+        callbackUrl: process.env.PORTAL_URL || 'http://localhost:3100',
       },
-    };
-
-    const json = await this.request('POST', '/v1/checkout/tokenized-card-payment', body);
+    });
     const charge = nombaData(json);
+    const processedAt = new Date().toISOString();
 
-    if (charge.status === 'SUCCESS' || charge.status === 'success') {
+    // `code: "00"` only means the request was handled. The outcome is in data.status.
+    if (charge.status === true || String(charge.status).toUpperCase() === 'SUCCESS') {
       return {
         status: 'succeeded',
-        chargeId: charge.reference ?? charge.id ?? opts.merchantTxRef,
+        chargeId: charge.transactionId ?? charge.orderReference ?? orderReference,
         amount: opts.amount,
         currency: 'NGN',
-        processedAt: charge.processedAt ?? new Date().toISOString(),
+        processedAt,
       };
     }
 
-    const failureCode = String(charge.responseCode ?? charge.code ?? '').toLowerCase();
-    const retryable = isRetryableFailure(failureCode);
-
+    const attemptRef = charge.orderReference ?? orderReference;
+    // The customer isn't here to type a one-time code, so another attempt would
+    // only ask for it again. Move on to the next way to pay.
+    if (charge.otpRequired) {
+      return { status: 'failed', reason: 'card_declined', retryable: false, processedAt, attemptRef };
+    }
+    const failure = String(charge.responseCode || charge.message || json.description || '').toLowerCase();
     return {
       status: 'failed',
-      reason: mapFailureReason(failureCode),
-      retryable,
-      processedAt: new Date().toISOString(),
-      attemptRef: charge.reference ?? undefined,
+      reason: mapFailureReason(failure),
+      retryable: isRetryableFailure(failure),
+      processedAt,
+      attemptRef,
     };
   }
 
   async createVirtualAccount(
     opts: VirtualAccountOptions,
   ): Promise<VirtualAccountResult> {
-    const body = {
-      accountRef: opts.reference,
+    const expiresAt = new Date(Date.now() + opts.expiresInDays * 86_400_000);
+    const path = this.subAccountId ? `/v1/accounts/virtual/${this.subAccountId}` : '/v1/accounts/virtual';
+    const json = await this.request('POST', path, {
+      accountRef: accountReference(opts.reference),
       accountName: opts.beneficiaryName,
-      amount: Math.round(opts.amount * 100),
-      expiryDate: new Date(Date.now() + opts.expiresInDays * 86_400_000).toISOString().split('T')[0],
-    };
-
-    const token = await this.getAccessToken();
-    const url = `${this.baseUrl}/v1/accounts/virtual/${this.subAccountId}`;
-    console.log(`[VA] Calling ${url} with token ${token.substring(0, 10)}...`);
-    const resp = await fetch(url, {
-      method: 'POST',
-      headers: { Authorization: `Bearer ${token}`, accountId: this.accountId, 'Content-Type': 'application/json' },
-      body: JSON.stringify(body),
+      expectedAmount: koboToNaira(opts.amount),
+      // Nomba's format, in UTC: 2026-01-30 12:15:00
+      expiryDate: expiresAt.toISOString().slice(0, 19).replace('T', ' '),
     });
-    const data = await resp.json();
-    console.log(`[VA] Status: ${resp.status}, code: ${data.code}, hasData: ${!!data.data}, dataKeys: ${data.data ? Object.keys(data.data).join(',') : 'none'}`);
-    if (!resp.ok) throw new Error(`Nomba VA creation failed (${resp.status}): ${JSON.stringify(data).substring(0, 200)}`);
-    const vaData = (data as any).data;
+    const account = nombaData(json);
+    // Never make up an account number: the customer would send money to it.
+    if (!account.bankAccountNumber) {
+      throw new Error(`Nomba did not return an account number: ${String(json.description ?? json.code ?? 'no reason given')}`);
+    }
 
     return {
       vaId: opts.reference,
-      accountNumber: vaData?.bankAccountNumber || `VA-${Date.now()}`,
-      bankName: vaData?.bankName || 'Nomba',
-      expiresAt: vaData?.expiryDate || '',
+      accountNumber: account.bankAccountNumber,
+      bankName: account.bankName || 'Nomba',
+      expiresAt: expiresAt.toISOString(),
     };
   }
 
@@ -153,7 +156,7 @@ export class RealNombaClient implements NombaClient {
 
   async sendTransfer(opts: TransferOptions): Promise<TransferResult> {
     const body = {
-      amount: Math.round(opts.amount * 100),
+      amount: koboToNaira(opts.amount),
       bankCode: opts.bankCode,
       accountNumber: opts.accountNumber,
       accountName: opts.accountName,

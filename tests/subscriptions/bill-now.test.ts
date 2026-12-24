@@ -17,7 +17,7 @@ describe('billNow', () => {
     expect(d).toEqual({
       ok: true,
       jobId: `bill-now-sub_1-${sub.next_billing_at.getTime()}`,
-      data: { subscriptionId: 'sub_1', customerId: 'cus_1', planId: 'plan_1', idemKey: 'billing:sub_1', merchantId: 'mer_1' },
+      data: { subscriptionId: 'sub_1', customerId: 'cus_1', planId: 'plan_1', idemKey: `billing:sub_1:${sub.next_billing_at.getTime()}`, merchantId: 'mer_1' },
     });
     expect(d.ok && d.jobId.includes(':')).toBe(false);
   });
@@ -26,6 +26,13 @@ describe('billNow', () => {
     const a = billNow(sub, now);
     const b = billNow(sub, new Date('2026-12-09T15:05:00Z'));
     expect(a.ok && b.ok && a.jobId === b.jobId).toBe(true);
+  });
+
+  it('gives the next period a different key, so it is charged again', () => {
+    const a = billNow(sub, now);
+    const next = new Date('2027-01-09T14:00:00Z');
+    const b = billNow({ ...sub, next_billing_at: next }, next);
+    expect(a.ok && b.ok && a.data.idemKey !== b.data.idemKey).toBe(true);
   });
 
   it('refuses a renewal that is not due yet or a subscription that is not active', () => {

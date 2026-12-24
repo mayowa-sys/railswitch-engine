@@ -4,7 +4,7 @@ import { BillingsQueue } from "../queues/billings.queue.js";
 import { GlobalLogger } from "../utils/logger.js";
 import { db } from "../db/client.js";
 import { SubscriptionsTable } from "../schema/subscriptions.schema.js";
-import { lte, sql, eq, and, gt } from "drizzle-orm";
+import { lte, gte, or, sql, eq, and, gt } from "drizzle-orm";
 import { Plan, PlansTable } from "../schema/plans.schema.js";
 import { PaymentMethodsTable } from "../schema/payment_methods.schema.js";
 import { InvoicesTable } from "../schema/invoices.schema.js";
@@ -15,7 +15,9 @@ import { retryJobId } from "../rails/cascade-coordinator.js";
 import { emitWebhooks } from "../webhooks/emitter.js";
 import type { DunningPolicy } from "../state-machines/subscription.js";
 import { CreditsTable } from "../schema/credits.schema.js";
+import { ProcessedEventsTable } from "../schema/processed_events.schema.js";
 import * as ProrationHelper from "../proration/proration-helper.js";
+import { renewalKey } from "../subscriptions/renewal-key.js";
 
 export interface ChargeSubscriptionData {
   subscriptionId: string;
@@ -147,12 +149,13 @@ export class BillingHelper {
 
 function buildChargeData(
   sub: typeof SubscriptionsTable.$inferSelect,
+  dueAt: Date,
 ): ChargeSubscriptionData {
   return {
     subscriptionId: sub.id,
     customerId: sub.customer_id,
     planId: sub.plan_id,
-    idemKey: `billing:${sub.id}`,
+    idemKey: renewalKey(sub.id, dueAt),
     merchantId: sub.merchant_id,
   };
 }
@@ -172,7 +175,7 @@ function isChargeData(data: BillingJobData): data is ChargeSubscriptionData {
   return "idemKey" in data;
 }
 
-class BillingService {
+export class BillingService {
   constructor(
     private billingHelper: BillingHelper,
     private logger: GlobalLogger,
@@ -184,7 +187,8 @@ class BillingService {
 
     const jobs = await Promise.allSettled(
       subscriptions.map((sub) =>
-        BillingsQueue!.add("charge", buildChargeData(sub), { delay: 2000 }),
+        // The query only returns rows whose next_billing_at has passed.
+        BillingsQueue!.add("charge", buildChargeData(sub, sub.next_billing_at!), { delay: 2000 }),
       ),
     );
 
@@ -232,7 +236,20 @@ class BillingService {
       return;
     }
 
+    // The job is for one billing date. If the subscription has moved on since it
+    // was queued (another job billed it), there is nothing left to do. If it is
+    // still due, the next poll queues a fresh job.
+    if (!sub.next_billing_at || data.idemKey !== renewalKey(sub.id, sub.next_billing_at)) {
+      this.logger.info('Charge job is for another billing date — skipping', { subscriptionId: sub.id });
+      return;
+    }
+
     const plan = await this.billingHelper.getPlanById(data.planId);
+    if (await this.isPeriodAlreadyBilled(sub.id, data.idemKey, sub.next_billing_at)) {
+      await this.advanceSettledPeriod(sub.id, plan);
+      return;
+    }
+
     const defaultPaymentMethod =
       await this.billingHelper.getDefaultPaymentMethod(data.customerId);
     if (!defaultPaymentMethod) {
@@ -279,16 +296,68 @@ class BillingService {
     const result = await billingHandler.bill({
       subscriptionId: data.subscriptionId,
       invoiceId: invoice.id,
-      amount: plan.amount,
+      // Charge what was invoiced: the plan price minus any credit just used.
+      amount: Number(invoice.amount),
       paymentMethodToken: defaultPaymentMethod.nomba_token,
       idempotencyKey: data.idemKey,
     });
 
     if (result.status === "paid") {
-      await this.handleSuccessfulPayment(data.subscriptionId, invoice.id, plan);
+      await this.handleSuccessfulPayment(data.subscriptionId, invoice, plan);
+    } else if (result.status === "already_processing") {
+      // Another job got to this renewal first. No charge was attempted here, so
+      // it isn't a failure: drop this job's invoice and tell nobody.
+      await db.update(InvoicesTable).set({ status: "void" }).where(eq(InvoicesTable.id, invoice.id));
     } else {
       await this.handleFailedPayment(data.subscriptionId, invoice.id, data.merchantId);
     }
+  }
+
+  /**
+   * Has this billing period already been through a charge? True for a renewal
+   * that failed and was then recovered on another rail, which leaves the
+   * subscription active with its old billing date.
+   */
+  private async isPeriodAlreadyBilled(subscriptionId: string, idemKey: string, dueAt: Date) {
+    const [event] = await db
+      .select({ id: ProcessedEventsTable.id })
+      .from(ProcessedEventsTable)
+      .where(
+        and(
+          eq(ProcessedEventsTable.subscription_id, subscriptionId),
+          or(
+            eq(ProcessedEventsTable.idempotency_key, `${idemKey}:cycle`),
+            // Keys had no billing date before, so an old one counts for this
+            // period only if it was recorded after the period fell due.
+            and(
+              eq(ProcessedEventsTable.idempotency_key, `billing:${subscriptionId}:cycle`),
+              gte(ProcessedEventsTable.created_at, dueAt),
+            ),
+          ),
+        ),
+      )
+      .limit(1);
+    return Boolean(event);
+  }
+
+  /** Move a settled subscription to its next billing date, without charging. */
+  private async advanceSettledPeriod(subscriptionId: string, plan: Plan) {
+    const now = new Date();
+    const nextBillingDate = getNextBillingDate(now, plan.interval, plan.interval_count);
+    await db
+      .update(SubscriptionsTable)
+      .set({ next_billing_at: nextBillingDate, current_period_start: now, current_period_end: nextBillingDate })
+      .where(
+        and(
+          eq(SubscriptionsTable.id, subscriptionId),
+          eq(SubscriptionsTable.state, "active"),
+          lte(SubscriptionsTable.next_billing_at, now),
+        ),
+      );
+    this.logger.info('Period already billed — moved to the next billing date', {
+      subscriptionId,
+      nextBilling: nextBillingDate.toISOString(),
+    });
   }
 
   async processTrialConversion(data: TrialConversionData) {
@@ -333,10 +402,10 @@ class BillingService {
 
   private async handleSuccessfulPayment(
     subscriptionId: string,
-    invoiceId: string,
+    invoice: typeof InvoicesTable.$inferSelect,
     plan: Plan,
   ) {
-    await BillingHelper.markInvoiceAsPaid(invoiceId, `${plan.amount}`);
+    await BillingHelper.markInvoiceAsPaid(invoice.id, invoice.amount);
 
     const nextBillingDate = getNextBillingDate(
       new Date(),

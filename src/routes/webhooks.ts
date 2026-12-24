@@ -1,5 +1,4 @@
 import { Router, type Request, type Response } from 'express';
-import crypto from 'node:crypto';
 import { db } from '../db/client.js';
 import { InvoicesTable } from '../schema/invoices.schema.js';
 import { SubscriptionsTable } from '../schema/subscriptions.schema.js';
@@ -8,42 +7,35 @@ import { DrizzleSubscriptionRepository } from '../db/drizzle-repository.js';
 import { SubscriptionWrapper } from '../wrapper/subscription-wrapper.js';
 import { eq } from 'drizzle-orm';
 import { emitWebhooks } from '../webhooks/emitter.js';
+import { verifyNombaSignature } from '../webhooks/nomba-signature.js';
 import { GlobalLogger } from '../utils/logger.js';
-import { createCascadeCoordinator, getOrchestrator } from '../rails/billing-handler-dependencies.js';
+import { createCascadeCoordinator } from '../rails/billing-handler-dependencies.js';
 import { BillingsQueue } from '../queues/billings.queue.js';
+import { invoiceIdFrom, nairaToKobo } from '../rails/nomba-format.js';
+import { retryJobId } from '../rails/cascade-coordinator.js';
 import { readPromise, withoutPromise } from '../recovery/promise-to-pay.js';
 
 export const webhooksRouter = Router();
 const logger = new GlobalLogger('WebhookHandler');
 
-function verifyNombaSignature(body: Buffer, signature: string): boolean {
-  const secret = process.env.NOMBA_WEBHOOK_SECRET;
-  if (!secret) {
-    logger.warn('No NOMBA_WEBHOOK_SECRET set — skipping signature verification');
-    return true;
-  }
-  try {
-    const expected = crypto
-      .createHmac('sha256', secret)
-      .update(body)
-      .digest('hex');
-    return crypto.timingSafeEqual(Buffer.from(expected), Buffer.from(signature));
-  } catch {
-    return false;
-  }
-}
+/** Only local development and tests may accept events without a configured secret. */
+const allowsUnsigned = () => ['development', 'test'].includes(process.env.NODE_ENV ?? '');
 
 webhooksRouter.post('/nomba', async (req: Request, res: Response) => {
   try {
-    const signature = req.headers['nomba-signature'] as string | undefined;
-    if (signature) {
-      const rawBody = Buffer.isBuffer(req.body)
-        ? req.body
-        : Buffer.from(JSON.stringify(req.body));
-      if (!verifyNombaSignature(rawBody, signature)) {
+    const secret = process.env.NOMBA_WEBHOOK_SECRET;
+    if (secret) {
+      if (!verifyNombaSignature(req.body, req.get('nomba-signature'), req.get('nomba-timestamp'), secret)) {
+        logger.warn('Rejected a Nomba webhook with a missing or invalid signature');
         res.status(401).json({ error: { code: 'INVALID_SIGNATURE', message: 'Bad signature' } });
         return;
       }
+    } else if (allowsUnsigned()) {
+      logger.warn('No NOMBA_WEBHOOK_SECRET set — accepting an unverified webhook in development');
+    } else {
+      logger.error('NOMBA_WEBHOOK_SECRET is not set — refusing Nomba webhook', new Error('missing NOMBA_WEBHOOK_SECRET'));
+      res.status(503).json({ error: { code: 'NOT_CONFIGURED', message: 'Webhook verification is not configured' } });
+      return;
     }
 
     const { event_type, requestId, data: eventData } = req.body as {
@@ -109,12 +101,22 @@ webhooksRouter.post('/nomba', async (req: Request, res: Response) => {
   }
 });
 
+/** What Nomba says arrived, in kobo. Undefined if the event doesn't say. */
+function receivedKobo(transaction: Record<string, unknown>): number | undefined {
+  const naira = Number(transaction.transactionAmount ?? NaN);
+  return Number.isFinite(naira) ? nairaToKobo(naira) : undefined;
+}
+
 async function handlePaymentSuccess(
   eventData: Record<string, unknown>,
   requestId: string,
 ) {
   const merchant = (eventData.merchant ?? eventData) as Record<string, unknown>;
-  const merchantTxRef = (merchant.merchantTxRef ?? merchant.orderReference ?? '') as string;
+  const order = (eventData.order ?? {}) as Record<string, unknown>;
+  // Nomba sends our reference as data.order.orderReference. The others are older test formats.
+  const merchantTxRef = invoiceIdFrom(
+    String(order.orderReference ?? merchant.merchantTxRef ?? merchant.orderReference ?? ''),
+  );
 
   if (!merchantTxRef) {
     logger.warn('payment_success without merchantTxRef', { requestId });
@@ -153,7 +155,6 @@ async function handlePaymentSuccess(
 
   if (!subscription) {
     logger.warn('payment_success: no matching invoice or subscription', { merchantTxRef });
-    await recordProcessed(requestId);
     return;
   }
 
@@ -161,8 +162,8 @@ async function handlePaymentSuccess(
   const wrapper = new SubscriptionWrapper({ repo });
 
   const merchantData = (eventData.merchant ?? {}) as Record<string, unknown>;
-  const amount = Number(merchantData.amount ?? eventData.amount ?? invoice?.amount ?? 990000);
   const transaction = (eventData.transaction ?? {}) as Record<string, unknown>;
+  const amount = receivedKobo(transaction) ?? Number(merchantData.amount ?? eventData.amount ?? invoice?.amount ?? 0);
   const txStatus = (transaction.status ?? 'SUCCESS') as string;
 
   if (txStatus !== 'SUCCESS' && txStatus !== 'success') {
@@ -217,53 +218,41 @@ async function handlePaymentSuccess(
       });
 
       if (failResult.state === 'va_fallback') {
-        try {
-          // Direct Nomba VA creation (bypasses orchestrator which has a parsing issue)
-          const url = `${process.env.NOMBA_BASE_URL || 'https://api.nomba.com'}/v1/accounts/virtual/${process.env.NOMBA_SUB_ACCOUNT_ID || ''}`;
-          const authResp = await fetch(`${process.env.NOMBA_BASE_URL || 'https://api.nomba.com'}/v1/auth/token/issue`, {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json', accountId: process.env.NOMBA_ACCOUNT_ID || 'f666ef9b-888e-4799-85ce-acb505b28023' },
-            body: JSON.stringify({ grant_type: 'client_credentials', client_id: process.env.NOMBA_CLIENT_ID, client_secret: process.env.NOMBA_CLIENT_SECRET }),
-          });
-          const authData = await authResp.json();
-          const token = (authData as any).data?.access_token;
-
-          if (token) {
-            const invoiceId = invoice?.id ?? failResult.context?.currentInvoiceId ?? '';
-            const vaResp = await fetch(url, {
-              method: 'POST',
-              headers: { 'Content-Type': 'application/json', 'Authorization': `Bearer ${token}`, accountId: process.env.NOMBA_ACCOUNT_ID || '' },
-              body: JSON.stringify({ accountName: 'Subscriber', accountRef: invoiceId, amount: 990000, expiryDate: new Date(Date.now() + 7*86400000).toISOString().split('T')[0] }),
-            });
-            const vaData = await vaResp.json();
-            const accountNumber = (vaData as any)?.data?.bankAccountNumber;
-            if (accountNumber) {
-              await wrapper.processEvent({
-                subscriptionId: subscription.id,
-                event: { type: 'VA_CREATED', vaId: accountNumber, expiresAt: new Date(Date.now() + 7*86400000).toISOString() },
-                idempotencyKey: `webhook:direct_va:${invoiceId}`,
-              });
-              logger.info('VA created via direct Nomba call', { subscriptionId: subscription.id, accountNumber });
-            }
-          }
-        } catch (vaErr) {
-          logger.warn('Direct VA creation failed', vaErr as Error);
-        }
+        await createCascadeCoordinator(subscription.merchant_id).initiateVAFallback(
+          subscription.id,
+          invoice.id,
+          Number(invoice.amount),
+          subscription.merchant_id,
+        );
       }
     }
-    await recordProcessed(requestId);
+    await recordProcessed(requestId, subscription);
     return;
   }
 
-  // Advance state machine: charge succeeded
-  const result = await wrapper.processEvent({
-    subscriptionId: subscription.id,
-    event: {
-      type: 'CHARGE_SUCCEEDED',
-      chargeId: requestId,
-    },
-    idempotencyKey: `webhook:payment_success:${requestId}`,
-  });
+  // Advance state machine: charge succeeded. The confirmation can arrive after the
+  // cascade has moved on, so it settles any state that is still owed money, but only
+  // if it pays the current invoice: an older payment must not clear this cycle.
+  let newState: string = subscription.state;
+  if (subscription.state === 'charging' || (invoice && invoice.id === subscription.current_invoice_id)) {
+    const result = await wrapper.processEvent({
+      subscriptionId: subscription.id,
+      event: {
+        type: 'CHARGE_SUCCEEDED',
+        chargeId: requestId,
+      },
+      idempotencyKey: `webhook:payment_success:${requestId}`,
+    });
+    newState = result.state;
+    if (invoice && newState === 'active') await cancelPendingRetries(subscription, invoice.id);
+  }
+  if (newState !== 'active') {
+    logger.warn('Card payment did not settle the subscription; needs manual reconciliation', {
+      subscriptionId: subscription.id,
+      invoiceId: invoice?.id,
+      state: newState,
+    });
+  }
 
   // Mark invoice as paid if it exists
   if (invoice) {
@@ -277,7 +266,7 @@ async function handlePaymentSuccess(
       .where(eq(InvoicesTable.id, invoice.id));
   }
 
-  await recordProcessed(requestId);
+  if (!(await recordProcessed(requestId, subscription))) return;
 
   // Emit outbound webhooks
   await emitWebhooks({
@@ -293,7 +282,7 @@ async function handlePaymentSuccess(
 
   logger.info('payment_success processed', {
     subscriptionId: subscription.id,
-    newState: result.state,
+    newState,
   });
 }
 
@@ -302,7 +291,7 @@ async function handleVAFunded(
   requestId: string,
 ) {
   const transaction = (eventData.transaction ?? {}) as Record<string, unknown>;
-  const accountRef = ((eventData.accountRef ?? transaction.aliasAccountReference ?? '') as string).trim();
+  const accountRef = invoiceIdFrom(String(eventData.accountRef ?? transaction.aliasAccountReference ?? ''));
 
   if (!accountRef) {
     logger.warn('virtual_account.funded without accountRef', { requestId });
@@ -318,12 +307,11 @@ async function handleVAFunded(
 
   if (invoices.length === 0) {
     logger.warn('virtual_account.funded: no matching invoice', { accountRef });
-    await recordProcessed(requestId);
     return;
   }
 
   const invoice = invoices[0];
-    if (!invoice) { await recordProcessed(requestId); return; }
+    if (!invoice) return;
 
   const [subscription] = await db
     .select()
@@ -331,10 +319,7 @@ async function handleVAFunded(
     .where(eq(SubscriptionsTable.id, invoice.subscription_id))
     .limit(1);
 
-  if (!subscription) {
-    await recordProcessed(requestId);
-    return;
-  }
+  if (!subscription) return;
 
   // A second transfer for a cycle that is already paid must not re-run recovery
   // or announce a second payment. (Refunding the overpayment is a manual step.)
@@ -343,14 +328,15 @@ async function handleVAFunded(
       invoiceId: invoice.id,
       requestId,
     });
-    await recordProcessed(requestId);
+    // Not recorded: this may be a second copy of the event that is settling the
+    // invoice right now, and that copy still has to record it and tell the merchant.
     return;
   }
 
   const repo = new DrizzleSubscriptionRepository(db, subscription.merchant_id);
   const wrapper = new SubscriptionWrapper({ repo });
 
-  const amountReceived = Number(eventData.amountReceived ?? eventData.amount ?? invoice.amount);
+  const amountReceived = receivedKobo(transaction) ?? Number(eventData.amountReceived ?? eventData.amount ?? invoice.amount);
   const amountExpected = Number(eventData.amountExpected ?? invoice.amount);
 
   // Handle under/over payment
@@ -383,7 +369,7 @@ async function handleVAFunded(
       state: result.state,
       amountReceived,
     });
-    await recordProcessed(requestId);
+    await recordProcessed(requestId, subscription);
     return;
   }
 
@@ -400,21 +386,11 @@ async function handleVAFunded(
     })
     .where(eq(InvoicesTable.id, invoice.id));
 
-  await recordProcessed(requestId);
+  const firstCopy = await recordProcessed(requestId, subscription);
 
-  // The money is in, so a card retry the customer promised for payday is no longer needed.
-  const promise = readPromise(subscription.metadata);
-  let cancelledRetryDate: string | null = null;
-  if (promise && promise.invoice_id === invoice.id) {
-    const job = BillingsQueue ? await BillingsQueue.getJob(promise.job_id) : undefined;
-    await job?.remove().catch(() => undefined);
-    await db
-      .update(SubscriptionsTable)
-      .set({ metadata: withoutPromise(subscription.metadata) })
-      .where(eq(SubscriptionsTable.id, subscription.id));
-    cancelledRetryDate = promise.date;
-  }
+  const cancelledRetryDate = await cancelPendingRetries(subscription, invoice.id);
 
+  if (!firstCopy) return;
   await emitWebhooks({
     event: 'va.credited',
     data: {
@@ -434,16 +410,52 @@ async function handleVAFunded(
   });
 }
 
-async function recordProcessed(requestId: string) {
-  try {
-    await db.insert(ProcessedEventsTable).values({
-      merchant_id: 'webhook',
-      subscription_id: 'webhook',
+/**
+ * The money is in, so remove the card retries still queued for this invoice: the
+ * cascade's own, and one the customer promised for payday. Returns the promised
+ * date if there was one. A retry that is already running is stopped by the state
+ * machine instead.
+ */
+async function cancelPendingRetries(
+  subscription: typeof SubscriptionsTable.$inferSelect,
+  invoiceId: string,
+): Promise<string | null> {
+  const removeJob = async (jobId: string) => {
+    const job = BillingsQueue ? await BillingsQueue.getJob(jobId) : undefined;
+    await job?.remove().catch(() => undefined);
+  };
+  await removeJob(retryJobId(subscription.id, invoiceId, subscription.retry_count));
+
+  const promise = readPromise(subscription.metadata);
+  if (!promise || promise.invoice_id !== invoiceId) return null;
+  await removeJob(promise.job_id);
+  await db
+    .update(SubscriptionsTable)
+    .set({ metadata: withoutPromise(subscription.metadata) })
+    .where(eq(SubscriptionsTable.id, subscription.id));
+  return promise.date;
+}
+
+/**
+ * Remember a handled event so a repeat is skipped. Returns false if another
+ * copy of the same event got here first, in which case the merchant has
+ * already been told. Events that match no subscription change nothing, so
+ * there is nothing to remember.
+ */
+async function recordProcessed(
+  requestId: string,
+  subscription: Pick<typeof SubscriptionsTable.$inferSelect, 'id' | 'merchant_id' | 'state'>,
+): Promise<boolean> {
+  const recorded = await db
+    .insert(ProcessedEventsTable)
+    .values({
+      merchant_id: subscription.merchant_id,
+      subscription_id: subscription.id,
       idempotency_key: `nomba:${requestId}`,
-      cached_state: 'active',
+      cached_state: subscription.state,
       cached_context: { eventType: 'webhook', requestId },
-    } as unknown as typeof ProcessedEventsTable.$inferInsert);
-  } catch {
-    // Already recorded or table constraint — safe to ignore
-  }
+    })
+    .onConflictDoNothing()
+    .returning({ id: ProcessedEventsTable.id });
+  return recorded.length > 0;
 }

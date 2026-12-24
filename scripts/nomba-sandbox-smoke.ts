@@ -7,7 +7,8 @@ const client = new RealNombaClient({
   clientId: process.env.NOMBA_CLIENT_ID!,
   clientSecret: process.env.NOMBA_CLIENT_SECRET!,
   accountId: process.env.NOMBA_ACCOUNT_ID!,
-  baseUrl: process.env.NOMBA_BASE_URL ?? 'https://sandbox.api.nomba.com',
+  subAccountId: process.env.NOMBA_SUB_ACCOUNT_ID ?? '',
+  baseUrl: process.env.NOMBA_BASE_URL ?? 'https://sandbox.nomba.com',
 });
 
 async function main() {
@@ -15,9 +16,11 @@ async function main() {
   try {
     const result = await client.chargeCard({
       token: 'tok_test_success',
-      amount: 2500,
+      amount: 2500_00, // kobo
       currency: 'NGN',
       customerId: 'cus_test_001',
+      customerEmail: 'test@example.com',
+      invoiceId: 'inv_test_001',
       merchantTxRef: `test-charge-${Date.now()}`,
     });
     console.log('  Result:', JSON.stringify(result, null, 2));
@@ -29,9 +32,11 @@ async function main() {
   try {
     const result = await client.chargeCard({
       token: 'tok_test_decline',
-      amount: 1500,
+      amount: 1500_00, // kobo
       currency: 'NGN',
       customerId: 'cus_test_002',
+      customerEmail: 'test@example.com',
+      invoiceId: 'inv_test_002',
       merchantTxRef: `test-decline-${Date.now()}`,
     });
     console.log('  Result:', JSON.stringify(result, null, 2));
@@ -42,7 +47,7 @@ async function main() {
   console.log('\n=== 3. TEST CREATE VIRTUAL ACCOUNT ===');
   try {
     const result = await client.createVirtualAccount({
-      amount: 5000,
+      amount: 5000_00, // kobo
       currency: 'NGN',
       reference: `test-va-${Date.now()}`,
       expiresInDays: 7,

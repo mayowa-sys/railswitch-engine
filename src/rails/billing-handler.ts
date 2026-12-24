@@ -38,7 +38,7 @@ export class BillingHandler {
       return this.handleCachedCycle(cycleResult);
     }
 
-    return this.attemptCharge(subscriptionId, paymentMethodToken, amount, cycleResult.context, idempotencyKey);
+    return this.attemptCharge(subscriptionId, invoiceId, paymentMethodToken, amount, cycleResult.context, idempotencyKey);
   }
 
   private handleCachedCycle(result: ProcessEventResult): BillingResult {
@@ -50,7 +50,7 @@ export class BillingHandler {
   }
 
   async retry(input: BillingInput): Promise<BillingResult> {
-    const { subscriptionId, amount, paymentMethodToken, idempotencyKey } = input;
+    const { subscriptionId, invoiceId, amount, paymentMethodToken, idempotencyKey } = input;
 
     const retryResult = await this.wrapper.processEvent({
       subscriptionId,
@@ -63,7 +63,7 @@ export class BillingHandler {
     }
 
     if (retryResult.state === 'charging') {
-      return this.attemptCharge(subscriptionId, paymentMethodToken, amount, retryResult.context, idempotencyKey);
+      return this.attemptCharge(subscriptionId, invoiceId, paymentMethodToken, amount, retryResult.context, idempotencyKey);
     }
 
     return { status: 'already_processing', state: retryResult.state, context: retryResult.context };
@@ -71,17 +71,23 @@ export class BillingHandler {
 
   private async attemptCharge(
     subscriptionId: string,
+    invoiceId: string,
     paymentMethodToken: string,
     amount: number,
     context: SubscriptionContext,
     idempotencyKey: string,
   ): Promise<BillingResult> {
-    const chargeResult = await this.orchestrator.attemptCharge({
-      context,
-      paymentMethodToken,
-      amount,
-      idempotencyKey: `${idempotencyKey}:charge`,
-    });
+    // Credit can cover the whole amount. There is nothing to ask the card for
+    // then, and a provider would reject a charge of zero.
+    const chargeResult = amount > 0
+      ? await this.orchestrator.attemptCharge({
+          context,
+          paymentMethodToken,
+          amount,
+          invoiceId,
+          idempotencyKey: `${idempotencyKey}:charge`,
+        })
+      : { status: 'succeeded' as const, chargeId: `credit:${idempotencyKey}` };
 
     if (chargeResult.status === 'succeeded') {
       const result = await this.wrapper.processEvent({

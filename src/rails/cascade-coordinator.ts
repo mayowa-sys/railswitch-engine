@@ -401,11 +401,19 @@ export class CascadeCoordinator {
     const wrapper = new SubscriptionWrapper({ repo });
 
     try {
-      const result = await wrapper.processEvent({
+      let result = await wrapper.processEvent({
         subscriptionId,
         event: { type: 'VA_EXPIRED' },
         idempotencyKey: `cascade:va_expired:${invoiceId}`,
       });
+      // Nomba can't send a USSD push, so there is no USSD payment to wait for.
+      if (result.state === 'ussd_fallback') {
+        result = await wrapper.processEvent({
+          subscriptionId,
+          event: { type: 'USSD_TIMEOUT' },
+          idempotencyKey: `cascade:ussd_skipped:${invoiceId}`,
+        });
+      }
 
       // Not only when this run changed the state: an earlier one may have stopped
       // right after that. The next step knows whether it has already been done.

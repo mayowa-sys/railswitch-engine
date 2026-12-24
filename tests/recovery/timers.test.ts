@@ -44,12 +44,12 @@ beforeEach(() => {
 afterAll(() => pool.end());
 
 type State = 'active' | 'va_fallback' | 'whatsapp_fallback';
-async function setup(state: State) {
+async function setup(state: State, ussdEnabled = false) {
   const sub = `sub_timer${run}${n}`;
   const inv = `inv_timer${run}${n++}`;
   await db.insert(SubscriptionsTable).values({
     id: sub, merchant_id: mer, customer_id: cus, plan_id: pln, state,
-    policy: { maxRetries: 3, ussdEnabled: false, graceHours: 72, baseDelayMinutes: 60, maxDelayHours: 72 },
+    policy: { maxRetries: 3, ussdEnabled, graceHours: 72, baseDelayMinutes: 60, maxDelayHours: 72 },
     current_period_start: new Date(), current_period_end: new Date(Date.now() + 30 * 86_400_000),
   });
   const invoice = (id: string) => ({ id, merchant_id: mer, subscription_id: sub, amount: '5000', due_date: new Date() });
@@ -101,8 +101,9 @@ describe('when the grace period ends', () => {
 });
 
 describe('when a transfer account expires', () => {
-  it('messages the customer once, even if the timer runs twice', async () => {
-    const t = await setup('va_fallback');
+  // Subscriptions made through the API have USSD on, but Nomba can't send one.
+  it.each([false, true])('messages the customer once, even if the timer runs twice (USSD on: %s)', async (ussdEnabled) => {
+    const t = await setup('va_fallback', ussdEnabled);
     await t.timers.handleVAExpiry(t.sub, t.inv, mer);
     await t.timers.handleVAExpiry(t.sub, t.inv, mer);
     expect(await t.state()).toBe('whatsapp_fallback');
@@ -110,8 +111,8 @@ describe('when a transfer account expires', () => {
     expect(graceTimers()).toHaveLength(1);
   });
 
-  it('finishes the step when the worker stopped right after saving the state', async () => {
-    const t = await setup('va_fallback');
+  it.each([false, true])('finishes the step when the worker stopped right after saving the state (USSD on: %s)', async (ussdEnabled) => {
+    const t = await setup('va_fallback', ussdEnabled);
     await t.stopAfterSaving();
     await t.timers.handleVAExpiry(t.sub, t.inv, mer);
     expect(t.message).toHaveBeenCalledTimes(1);

@@ -9,6 +9,7 @@ import {
 } from "vitest";
 import { MerchantsTable } from "../../src/schema/merchants.schema";
 import { app } from "../../src/app";
+import { serve } from "../support/serve.js";
 import request from "supertest";
 import { drizzle } from "drizzle-orm/node-postgres";
 import { PlansTable } from "../../src/schema/plans.schema";
@@ -20,6 +21,8 @@ import { eq, inArray } from "drizzle-orm";
 import { randomBytes } from "node:crypto";
 import { ApiKeysTable } from "../../src/schema/api_keys.schema";
 import { hashApiKey } from "../../src/middleware/api-key";
+
+const server = await serve(app);
 
 const myOwndb = drizzle(process.env.DATABASE_URL!);
 type Tables = typeof CustomersTable | typeof PaymentMethodsTable | typeof InvoicesTable | typeof SubscriptionsTable | typeof PlansTable;
@@ -228,7 +231,7 @@ describe.each(tenantScopedResources)(
     });
 
     it("returns 404 when Merchant B reads Merchant A's resource", async () => {
-      const res = await request(app)
+      const res = await request(server)
         .get(`${endpoint}/${resourceId}`)
         .set("Authorization", `Bearer ${merchantBKey}`)
         // A spoofed merchant header must be ignored: identity comes from the key.
@@ -238,7 +241,7 @@ describe.each(tenantScopedResources)(
 
     it("rejects a forged key that names Merchant A", async () => {
       const forged = `sk_test_${merchantA.id}__${randomBytes(16).toString("base64url")}`;
-      const res = await request(app)
+      const res = await request(server)
         .get(`${endpoint}/${resourceId}`)
         .set("Authorization", `Bearer ${forged}`);
       expect(res.status).toBe(401);

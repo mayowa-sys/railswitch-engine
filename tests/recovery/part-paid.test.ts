@@ -6,6 +6,7 @@ import request from 'supertest';
 import { randomBytes } from 'node:crypto';
 import { eq } from 'drizzle-orm';
 import { app } from '../../src/app.js';
+import { serve } from '../support/serve.js';
 import { db, pool } from '../../src/db/client.js';
 import { hashApiKey } from '../../src/middleware/api-key.js';
 import { ApiKeysTable } from '../../src/schema/api_keys.schema.js';
@@ -22,6 +23,8 @@ import { emitWebhooks } from '../../src/webhooks/emitter.js';
 import { BillingHelper, BillingService } from '../../src/workers/billing.worker.js';
 import { renewalKey } from '../../src/subscriptions/renewal-key.js';
 import { GlobalLogger } from '../../src/utils/logger.js';
+
+const server = await serve(app);
 
 const queue = vi.hoisted(() => ({ add: vi.fn(async () => undefined), getJob: vi.fn(async () => undefined) }));
 vi.mock('../../src/queues/billings.queue.js', () => ({ BillingsQueue: queue }));
@@ -67,7 +70,7 @@ async function setup(state: State, amountPaid = '3000') {
   return { sub, inv, state: state_ };
 }
 const call = (method: 'get' | 'post', path: string, body?: object) =>
-  request(app)[method](path).set('Authorization', `Bearer ${key}`).send(body);
+  request(server)[method](path).set('Authorization', `Bearer ${key}`).send(body);
 
 describe('a part-paid cycle', () => {
   it('is not charged to the card, by request or on schedule', async () => {

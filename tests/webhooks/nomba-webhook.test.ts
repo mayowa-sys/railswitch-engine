@@ -6,6 +6,7 @@ import request from 'supertest';
 import { createHmac } from 'node:crypto';
 import { eq } from 'drizzle-orm';
 import { app } from '../../src/app.js';
+import { serve } from '../support/serve.js';
 import { db, pool } from '../../src/db/client.js';
 import { MerchantsTable } from '../../src/schema/merchants.schema.js';
 import { CustomersTable } from '../../src/schema/customers.schema.js';
@@ -20,6 +21,8 @@ import { RailOrchestrator } from '../../src/rails/orchestrator.js';
 import { BillingHandler } from '../../src/rails/billing-handler.js';
 import { SubscriptionWrapper } from '../../src/wrapper/subscription-wrapper.js';
 import { DrizzleSubscriptionRepository } from '../../src/db/drizzle-repository.js';
+
+const server = await serve(app);
 
 vi.mock('../../src/queues/billings.queue.js', () => ({ BillingsQueue: null }));
 vi.mock('../../src/webhooks/emitter.js', () => ({ emitWebhooks: vi.fn(async () => undefined) }));
@@ -90,7 +93,7 @@ function sign(e: Event, timestamp: string, secret = SECRET) {
   return createHmac('sha256', secret).update(text).digest('base64');
 }
 function post(e: Event, headers: Record<string, string> = {}) {
-  return request(app).post('/webhooks/nomba').set(headers).send(e);
+  return request(server).post('/webhooks/nomba').set(headers).send(e);
 }
 const signed = (e: Event, at = '2026-12-24T10:00:05Z') => ({ 'nomba-signature': sign(e, at), 'nomba-timestamp': at });
 

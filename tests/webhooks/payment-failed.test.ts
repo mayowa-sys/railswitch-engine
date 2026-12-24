@@ -5,6 +5,7 @@ import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vites
 import request from 'supertest';
 import { eq } from 'drizzle-orm';
 import { app } from '../../src/app.js';
+import { serve } from '../support/serve.js';
 import { db, pool } from '../../src/db/client.js';
 import { MerchantsTable } from '../../src/schema/merchants.schema.js';
 import { CustomersTable } from '../../src/schema/customers.schema.js';
@@ -17,6 +18,8 @@ import { MockNombaClient } from '../../src/rails/mock-nomba-client.js';
 import { RailOrchestrator } from '../../src/rails/orchestrator.js';
 import { createCascadeCoordinator } from '../../src/rails/billing-handler-dependencies.js';
 import type { ChargeResult } from '../../src/rails/nomba-client.js';
+
+const server = await serve(app);
 
 const queue = vi.hoisted(() => ({ add: vi.fn(async () => undefined), getJob: vi.fn(async () => undefined) }));
 vi.mock('../../src/queues/billings.queue.js', () => ({ BillingsQueue: queue }));
@@ -71,7 +74,7 @@ async function setup() {
       },
     },
   });
-  const post = (event: object) => request(app).post('/webhooks/nomba').send(event);
+  const post = (event: object) => request(server).post('/webhooks/nomba').send(event);
   const row = async () => (await db.select().from(SubscriptionsTable).where(eq(SubscriptionsTable.id, sub)))[0]!;
   return { sub, inv, charge, retry, failure, post, row };
 }

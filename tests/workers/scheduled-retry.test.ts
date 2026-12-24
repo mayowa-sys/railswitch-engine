@@ -10,6 +10,7 @@ import { hashApiKey } from '../../src/middleware/api-key.js';
 import { ApiKeysTable } from '../../src/schema/api_keys.schema.js';
 import { AuditLog } from '../../src/schema/audit_log.schema.js';
 import { emitWebhooks } from '../../src/webhooks/emitter.js';
+import { serve } from '../support/serve.js';
 import { cardReference } from '../../src/rails/nomba-format.js';
 import { renewalKey } from '../../src/subscriptions/renewal-key.js';
 import { db, pool } from '../../src/db/client.js';
@@ -40,6 +41,7 @@ vi.mock('bullmq', () => ({
 vi.mock('../../src/webhooks/emitter.js', () => ({ emitWebhooks: vi.fn(async () => undefined) }));
 await import('../../src/workers/billing.worker.js');
 const { app } = await import('../../src/app.js');
+const server = await serve(app);
 
 const run = Date.now().toString(36);
 const [mer, cus, pln] = ['mer', 'cus', 'pln'].map((p) => `${p}_sched${run}`) as [string, string, string];
@@ -158,7 +160,7 @@ describe('a scheduled card retry', () => {
 describe('a card payment confirmed by both the charge and the webhook', () => {
   /** Nomba's payment_success for a charge, sent before or after the charge answers. */
   const confirm = (inv: string, merchantTxRef: string) =>
-    request(app).post('/webhooks/nomba').send({
+    request(server).post('/webhooks/nomba').send({
       event_type: 'payment_success',
       requestId: `req_${inv}`,
       data: {
@@ -232,7 +234,7 @@ describe('a charge that never got an answer', () => {
 
   it('can be settled by a person who has checked with Nomba', async () => {
     const { sub, row, invoices } = await lostCharge(61);
-    const res = await request(app).post(`/v1/actions/${sub}/mark-recovered`).set('Authorization', `Bearer ${key}`).send({ reason: 'seen in Nomba' });
+    const res = await request(server).post(`/v1/actions/${sub}/mark-recovered`).set('Authorization', `Bearer ${key}`).send({ reason: 'seen in Nomba' });
     expect(res.status).toBe(200);
     expect((await row()).state).toBe('active');
     expect((await invoices())[0]!.status).toBe('paid');

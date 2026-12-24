@@ -5,6 +5,7 @@
 import { describe, it, expect } from 'vitest';
 import request from 'supertest';
 import express from 'express';
+import { serve } from './support/serve.js';
 import { createStatusHandler, type StatusHandlerDeps } from '../src/status/route.js';
 
 function makeApp(overrides: Partial<StatusHandlerDeps> = {}) {
@@ -21,7 +22,7 @@ function makeApp(overrides: Partial<StatusHandlerDeps> = {}) {
 
 describe('GET /status', () => {
   it('returns 200 with expected shape when probes succeed', async () => {
-    const res = await request(makeApp()).get('/status');
+    const res = await request(await serve(makeApp())).get('/status');
 
     expect(res.status).toBe(200);
     expect(res.body.status).toBe('ok');
@@ -42,7 +43,7 @@ describe('GET /status', () => {
     const app = makeApp({
       postgres: async () => ({ status: 'degraded', details: 'connection refused' }),
     });
-    const res = await request(app).get('/status');
+    const res = await request(await serve(app)).get('/status');
 
     expect(res.status).toBe(200);
     expect(res.body.status).toBe('degraded');
@@ -54,7 +55,7 @@ describe('GET /status', () => {
     const app = makeApp({
       redis: async () => ({ status: 'degraded', details: 'timeout' }),
     });
-    const res = await request(app).get('/status');
+    const res = await request(await serve(app)).get('/status');
 
     expect(res.status).toBe(200);
     expect(res.body.status).toBe('degraded');
@@ -66,7 +67,7 @@ describe('GET /status', () => {
       postgres: async () => ({ status: 'not_configured' }),
       redis: async () => ({ status: 'not_configured' }),
     });
-    const res = await request(app).get('/status');
+    const res = await request(await serve(app)).get('/status');
 
     expect(res.body.status).toBe('ok');
   });
@@ -78,7 +79,7 @@ describe('GET /status', () => {
       // First call captures startedAt; second call is "now" inside the handler.
       now: () => (callCount++ === 0 ? started : new Date(started.getTime() + 90_000)),
     });
-    const res = await request(app).get('/status');
+    const res = await request(await serve(app)).get('/status');
 
     expect(res.body.started_at).toBe('2026-06-22T10:00:00.000Z');
     expect(res.body.uptime_seconds).toBe(90);

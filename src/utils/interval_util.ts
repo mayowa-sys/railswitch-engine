@@ -1,5 +1,3 @@
-import { AnyColumn, sql } from "drizzle-orm";
-
 const DAY_NAMES: Record<string, number> = {
   sun: 0, mon: 1, tue: 2, wed: 3, thu: 4, fri: 5, sat: 6,
 };
@@ -73,8 +71,4 @@ export function getNextBillingDate(
       return new Date(from.getFullYear(), from.getMonth() + 1, from.getDate());
     }
   }
-}
-
-export function setNextDate(column: AnyColumn, days: number) {
-  return sql`${column} INTERVAL '${days}'`;
 }

@@ -8,7 +8,6 @@ import { createStatusHandler } from './status/route.js';
 import { probePostgres, probeRedis } from './status/probes.js';
 import { requireApiKey, requireApiKeyExcept } from './middleware/api-key.js';
 import { setRLSContext } from './middleware/rls.js';
-import { requestId } from './middleware/request-id.js';
 import { plansRouter } from './routes/plans.js';
 import { customersRouter } from './routes/customers.js';
 import { subscriptionsRouter } from './routes/subscriptions.js';
@@ -31,7 +30,6 @@ const pkg = JSON.parse(
 export const app = express();
 app.use(helmet());
 app.use(express.json({ limit: '10kb' }));
-app.use(requestId);
 
 const authLimiter = rateLimit({
   windowMs: 15 * 60 * 1000,

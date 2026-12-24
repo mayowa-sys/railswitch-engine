@@ -49,11 +49,6 @@ export const db: typeof systemDb = new Proxy(systemDb, {
   },
 });
 
-/** The merchant whose tenant scope is active, if any. */
-export function currentMerchantId(): string | undefined {
-  return tenantStorage.getStore()?.merchantId;
-}
-
 async function enterTenant(client: PoolClient, merchantId: string): Promise<void> {
   await client.query(`SET ROLE ${TENANT_ROLE}`);
   await client.query(`SELECT set_config('app.current_merchant_id', $1, false)`, [merchantId]);

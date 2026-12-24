@@ -48,7 +48,6 @@ export function generateInvoicePDF(invoice: InvoicePDFData, res: Response) {
 
   // From / To
   const leftX = 50;
-  const rightX = 350;
   doc.fontSize(10).fillColor('#999').text('FROM', leftX, doc.y);
   doc.fillColor('#111').text(invoice.merchant.name || 'RailSwitch Merchant', leftX, doc.y + 5);
   doc.moveDown(1.5);

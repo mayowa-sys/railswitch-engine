@@ -133,14 +133,6 @@ export class BillingHelper {
       .where(eq(SubscriptionsTable.id, subscriptionId));
   }
 
-  async updateSubscriptionState(subscriptionId: string, state: string) {
-    await db
-      .update(SubscriptionsTable)
-      .set({
-        state: state as (typeof SubscriptionsTable.$inferSelect)["state"],
-      })
-      .where(eq(SubscriptionsTable.id, subscriptionId));
-  }
 }
 
 function buildChargeData(

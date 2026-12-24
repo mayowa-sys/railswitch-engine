@@ -1,5 +1,5 @@
 import Decimal from "decimal.js";
-import { eq, and, isNull, gt as drizzleGt } from "drizzle-orm";
+import { eq, and } from "drizzle-orm";
 import { db } from "../db/client.js";
 import { nextRetryAt } from "../rails/retry-timing.js";
 import { CreditsTable } from "../schema/credits.schema.js";
@@ -52,7 +52,7 @@ export async function getRemainingCredits(subId: string, planId: string) {
  *
  * @param chargeAmount - The original charge amount
  * @param availableCredits - Array of credit records from the database
- * @returns Object containing netCharge (amount after credits) and consumedCredits (credit IDs used)
+ * @returns netCharge (what is left to pay) and creditApplied (how much credit was used)
  */
 export async function applyCreditsToCharge(
   chargeAmount: Decimal | number,
@@ -63,7 +63,6 @@ export async function applyCreditsToCharge(
   }>,
 ) {
   const charge = new Decimal(chargeAmount);
-  //   const consumedCredits: string[] = [];
   let remainingCharge = charge;
 
   for (const credit of availableCredits) {
@@ -90,13 +89,11 @@ export async function applyCreditsToCharge(
         .where(eq(CreditsTable.id, credit.id));
 
       remainingCharge = remainingCharge.minus(creditToApply);
-      //   consumedCredits.push(credit.id);
     }
   }
 
   return {
     netCharge: remainingCharge.toNumber(),
-    // consumedCredits,
     creditApplied: charge.minus(remainingCharge).toNumber(),
   };
 }

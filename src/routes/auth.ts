@@ -148,6 +148,7 @@ authRouter.get('/keys', async (req: Request, res: Response) => {
     const keys = await db.select().from(ApiKeysTable).where(eq(ApiKeysTable.merchant_id, merchantId));
     res.json({ data: keys.map(k => ({ id: k.id, mode: k.type, prefix: k.key_prefix, is_active: !k.revoked_at, created_at: k.created_at })) });
   } catch (err) {
+    console.error('[auth] list keys error:', err);
     res.status(500).json({ error: { code: 'INTERNAL_ERROR', message: 'Failed to list keys' } });
   }
 });
@@ -166,6 +167,7 @@ authRouter.post('/keys', async (req: Request, res: Response) => {
     }).returning();
     res.status(201).json({ data: { id: key.id, mode: key.type, prefix: key.key_prefix, is_active: true, key: apiKey.raw, created_at: key.created_at } });
   } catch (err) {
+    console.error('[auth] create key error:', err);
     res.status(500).json({ error: { code: 'INTERNAL_ERROR', message: 'Failed to create key' } });
   }
 });
@@ -181,6 +183,7 @@ authRouter.delete('/keys/:id', async (req: Request, res: Response) => {
     await db.update(ApiKeysTable).set({ revoked_at: new Date() }).where(eq(ApiKeysTable.id, req.params.id));
     res.json({ data: { id: key.id, revoked: true } });
   } catch (err) {
+    console.error('[auth] revoke key error:', err);
     res.status(500).json({ error: { code: 'INTERNAL_ERROR', message: 'Failed to revoke key' } });
   }
 });

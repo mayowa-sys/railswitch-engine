@@ -8,8 +8,8 @@
 // WhatsApp sends) are the responsibility of the wrapper that owns
 // the actor instance.
 //
-// WRAPPER RESPONSIBILITIES (separate file, not yet written)
-// ---------------------------------------------------------
+// WRAPPER RESPONSIBILITIES (src/wrapper/subscription-wrapper.ts)
+// --------------------------------------------------------------
 // - BEGIN TRANSACTION, SELECT subscription FOR UPDATE
 // - Check idempotency key against processed_events table
 // - createActor(subscriptionMachine, { input: subscription })
@@ -343,5 +343,3 @@ export const subscriptionMachine = setup({
     },
   },
 });
-
-export type SubscriptionMachine = typeof subscriptionMachine;

@@ -4,8 +4,8 @@
 // IMPORTANT
 // ---------
 // This file defines OUR interface. It is not a wrapper around Nomba's SDK.
-// The real implementation (lands July 1+) translates between this interface
-// and Nomba's actual API. Until then, only the mock implements it.
+// RealNombaClient translates between this interface and Nomba's actual API;
+// MockNombaClient stands in for it when there are no credentials.
 //
 // Method signatures are driven by what the rail orchestrator needs, not by
 // what Nomba happens to expose. This keeps us in control of our own surface.
@@ -136,7 +136,7 @@ export interface NombaClient {
   createVirtualAccount(opts: VirtualAccountOptions): Promise<VirtualAccountResult>;
 
   /**
-   * Trigger a USSD payment push. Availability TBD on July 1 —
+   * Trigger a USSD payment push. Nomba has no USSD push, so the real client throws —
    * orchestrator falls through to WhatsApp if this throws UnsupportedRailError.
    */
   triggerUSSD(opts: USSDOptions): Promise<USSDResult>;

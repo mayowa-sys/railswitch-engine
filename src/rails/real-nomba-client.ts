@@ -1,5 +1,5 @@
 //
-// Production NombaClient implementation — landed July 1 2026.
+// Production NombaClient implementation.
 // Translates between RailSwitch's NombaClient interface and Nomba's REST API.
 //
 // Auth: OAuth 2.0 client_credentials. Token cached in-memory, refreshed at

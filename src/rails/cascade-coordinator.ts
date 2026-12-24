@@ -62,32 +62,6 @@ export class CascadeCoordinator {
   }
 
   /**
-   * Main entry point for a billing cycle. Attempts the card charge and
-   * handles the cascade progression if it fails.
-   */
-  async processBillingCycle(input: {
-    subscriptionId: string;
-    invoiceId: string;
-    amount: number;
-    paymentMethodToken: string;
-    idempotencyKey: string;
-  }): Promise<BillingResult> {
-    const result = await this.billingHandler.bill({
-      subscriptionId: input.subscriptionId,
-      invoiceId: input.invoiceId,
-      amount: input.amount,
-      paymentMethodToken: input.paymentMethodToken,
-      idempotencyKey: input.idempotencyKey,
-    });
-
-    if (result.status === 'failed' || result.status === 'already_processing') {
-      await this.handleFailedCharge(input.subscriptionId, input.invoiceId, input.amount, result.context);
-    }
-
-    return result;
-  }
-
-  /**
    * Handles a retry attempt. Same charge flow but triggered by RETRY_DUE.
    */
   async processRetry(input: {
@@ -518,75 +492,6 @@ export class CascadeCoordinator {
       }
     } catch (err) {
       this.logger.error('Grace expiry handling failed', err as Error, { subscriptionId });
-    }
-  }
-
-  /**
-   * Initial signup recovery: when a customer's first card fails at subscription
-   * creation, generate a VA immediately so they can still subscribe via bank transfer.
-   * No card retries — straight to VA.
-   */
-  async initiateSignupVAFallback(
-    subscriptionId: string,
-    invoiceId: string,
-    amount: number,
-    merchantId: string,
-  ) {
-    this.logger.info('Initiating signup VA fallback', { subscriptionId, invoiceId });
-
-    const repo = new DrizzleSubscriptionRepository(db, merchantId);
-    const wrapper = new SubscriptionWrapper({ repo });
-
-    const [sub] = await db
-      .select()
-      .from(SubscriptionsTable)
-      .where(eq(SubscriptionsTable.id, subscriptionId))
-      .limit(1);
-
-    if (!sub) {
-      this.logger.warn('Subscription not found for signup VA', { subscriptionId });
-      return;
-    }
-
-    try {
-      const va = await this.orchestrator.createVirtualAccount({
-        context: {
-          subscriptionId: sub.id,
-          merchantId: sub.merchant_id,
-          customerId: sub.customer_id,
-          planId: sub.plan_id,
-          policy: sub.policy as DunningPolicy,
-          retryCount: 0,
-        },
-        amount,
-        invoiceId,
-        expiresInDays: 7,
-      });
-
-      // Advance state machine: move from pending/charging to VA fallback then record VA
-      await wrapper.processEvent({
-        subscriptionId,
-        event: { type: 'CYCLE_BOUNDARY_REACHED', invoiceId },
-        idempotencyKey: `signup:cycle:${invoiceId}`,
-      });
-
-      await wrapper.processEvent({
-        subscriptionId,
-        event: {
-          type: 'VA_CREATED',
-          vaId: va.accountNumber,
-          expiresAt: va.expiresAt,
-        },
-        idempotencyKey: `signup:va_created:${invoiceId}`,
-      });
-
-      this.logger.info('Signup VA fallback complete', {
-        subscriptionId,
-        vaId: va.vaId,
-        accountNumber: va.accountNumber,
-      });
-    } catch (err) {
-      this.logger.error('Signup VA fallback failed', err as Error, { subscriptionId });
     }
   }
 }

@@ -24,6 +24,7 @@ import { DrizzleSubscriptionRepository } from '../db/drizzle-repository.js';
 import { SubscriptionWrapper } from '../wrapper/subscription-wrapper.js';
 import { BillingsQueue } from '../queues/billings.queue.js';
 import { createCascadeCoordinator } from '../rails/billing-handler-dependencies.js';
+import { koboToNaira } from '../rails/nomba-format.js';
 import { retryJobId } from '../rails/cascade-coordinator.js';
 import { amountDue, isUnderReview } from '../invoices/receipts.js';
 import { checkPromiseDate, promiseJobId, readPromise, withoutPromise } from '../recovery/promise-to-pay.js';
@@ -56,8 +57,6 @@ async function currentInvoice(sub: Sub) {
     .limit(1);
   return invoice ?? null;
 }
-
-const koboToNaira = (kobo: unknown) => Math.round(Number(kobo ?? 0)) / 100;
 
 /** Part of the money has arrived, so the card must not be charged for the full amount. */
 function refuseIfUnderReview(invoice: Awaited<ReturnType<typeof currentInvoice>>, res: Response): boolean {
@@ -101,7 +100,7 @@ recoveryRouter.get('/:id', async (req: Request, res: Response) => {
       merchant_name: merchant?.name ?? null,
       plan_name: plan?.name ?? null,
       // After payment this stays the invoice amount, so a caller can say what was paid.
-      amount_due_naira: invoice ? koboToNaira(invoice.status === 'paid' ? invoice.amount : amountDue(invoice)) : null,
+      amount_due_naira: invoice ? koboToNaira(invoice.status === 'paid' ? Number(invoice.amount) : amountDue(invoice)) : null,
       failure_reason: sub.last_failure_reason,
       promise_to_pay_date: promise?.date ?? null,
       transfer_account:

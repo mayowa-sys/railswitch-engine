@@ -3,7 +3,6 @@
 // Uses a pluggable transport ( SMTP, SendGrid, Postmark, etc.)
 // Falls back to console logging when no transport is configured.
 
-import { GlobalLogger } from '../utils/logger.js';
 import { generateDunningMessage } from '../ai/dunning-generator.js';
 
 export interface EmailMessage {
@@ -96,24 +95,6 @@ export function paymentRecoveredEmail(opts: { customerName: string; planName: st
       </div>
     `,
     text: `Payment Received\n\nHi ${opts.customerName},\nYour payment of ₦${opts.amount.toLocaleString()} for the ${opts.planName} plan has been received. Thank you!`,
-  };
-}
-
-export function subscriptionCancelledEmail(opts: { customerName: string; planName: string; portalLink: string }): EmailMessage {
-  return {
-    to: '',
-    subject: `Subscription Cancelled — ${opts.planName}`,
-    html: `
-      <div style="font-family:sans-serif;max-width:600px;margin:0 auto;padding:20px">
-        <h2>Subscription Cancelled</h2>
-        <p>Hi ${opts.customerName},</p>
-        <p>Your <strong>${opts.planName}</strong> subscription has been cancelled due to non-payment.</p>
-        <p>You can resubscribe anytime:</p>
-        <p><a href="${opts.portalLink}" style="display:inline-block;padding:12px 24px;background:#6366f1;color:#fff;text-decoration:none;border-radius:6px">Resubscribe</a></p>
-        <p>— The RailSwitch Team</p>
-      </div>
-    `,
-    text: `Subscription Cancelled\n\nHi ${opts.customerName},\nYour ${opts.planName} subscription has been cancelled due to non-payment.\nResubscribe: ${opts.portalLink}`,
   };
 }
 

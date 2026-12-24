@@ -71,7 +71,7 @@ export async function dispatchWebhookEvent(
     for (const endpoint of endpoints) {
       if (endpoint.status !== 'active') continue;
 
-      deliverWebhook(endpoint.url, payload, endpoint.id, merchantId).catch((err) => {
+      deliverWebhook(endpoint.url, payload, endpoint.id).catch((err) => {
         logger.error('Webhook delivery failed', err as Error, { event, endpointId: endpoint.id });
       });
     }
@@ -84,7 +84,6 @@ async function deliverWebhook(
   url: string,
   payload: WebhookPayload,
   endpointId: string,
-  merchantId: string,
 ) {
   const body = JSON.stringify(payload);
   const timestamp = Date.now().toString();

@@ -11,7 +11,7 @@ import { PlansTable } from '../schema/plans.schema.js';
 import { CustomersTable } from '../schema/customers.schema.js';
 import { DrizzleSubscriptionRepository } from '../db/drizzle-repository.js';
 import { SubscriptionWrapper } from '../wrapper/subscription-wrapper.js';
-import { RailOrchestrator } from '../rails/orchestrator.js';
+import { getOrchestrator } from '../rails/billing-handler-dependencies.js';
 import { isAwaitingPayment } from '../rails/cascade-coordinator.js';
 import { dispatchWebhookEvent } from '../webhooks/webhook-dispatcher.js';
 import { amountDue } from '../invoices/receipts.js';
@@ -106,7 +106,7 @@ merchantActionsRouter.post('/:id/mark-recovered', async (req: Request, res: Resp
     });
 
     // Send recovery email
-    const orchestrator = new RailOrchestrator({ nomba: null as any });
+    const orchestrator = getOrchestrator();
     const [invoice] = await db.select().from(InvoicesTable).where(eq(InvoicesTable.id, sub.current_invoice_id ?? '')).limit(1);
     await orchestrator.sendPaymentRecoveredEmail({
       customerId: sub.customer_id,
@@ -141,10 +141,8 @@ merchantActionsRouter.post('/:id/send-reminder', async (req: Request, res: Respo
     }
 
     const [invoice] = await db.select().from(InvoicesTable).where(eq(InvoicesTable.id, sub.current_invoice_id ?? '')).limit(1);
-    const [customer] = await db.select().from(CustomersTable).where(eq(CustomersTable.id, sub.customer_id)).limit(1);
-    const [plan] = await db.select().from(PlansTable).where(eq(PlansTable.id, sub.plan_id)).limit(1);
 
-    const orchestrator = new RailOrchestrator({ nomba: null as any });
+    const orchestrator = getOrchestrator();
     const amount = invoice ? amountDue(invoice) : 0;
     const dayNumber = sub.retry_count;
 

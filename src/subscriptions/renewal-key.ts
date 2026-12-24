@@ -7,3 +7,12 @@
 export function renewalKey(subscriptionId: string, dueAt: Date): string {
   return `billing:${subscriptionId}:${dueAt.getTime()}`;
 }
+
+/**
+ * Idempotency key for one card retry: the cycle's invoice plus the attempt number.
+ * The scheduled retry, a payday promise and "retry now" all use it, so whichever
+ * runs first makes the attempt and the others do nothing.
+ */
+export function retryKey(subscriptionId: string, invoiceId: string, retryCount: number): string {
+  return `billing:${subscriptionId}:retry:${invoiceId}:${retryCount}`;
+}

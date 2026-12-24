@@ -152,6 +152,7 @@ recoveryRouter.post('/:id/promise-to-pay', async (req: Request, res: Response) =
     await removeJob(jobId);
     await BillingsQueue.add(
       'cascade_retry',
+      // No attempt number: the promise must still run if another retry comes first.
       { subscriptionId: sub.id, invoiceId: invoice.id, amount: Number(invoice.amount), merchantId: sub.merchant_id },
       { delay: Math.max(0, check.runAt.getTime() - Date.now()), jobId },
     );
@@ -262,9 +263,7 @@ recoveryRouter.post('/:id/retry-now', async (req: Request, res: Response) => {
       invoiceId: invoice.id,
       amount: Number(invoice.amount),
       paymentMethodToken: method.nomba_token,
-      // One manual retry per attempt number per invoice: a repeated request replays
-      // the same result, and a new cycle (new invoice) gets fresh keys.
-      idempotencyKey: `recovery:retry-now:${sub.id}:${invoice.id}:${sub.retry_count}`,
+      retryCount: sub.retry_count,
     });
 
     res.json({

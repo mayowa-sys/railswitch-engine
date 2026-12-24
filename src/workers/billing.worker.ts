@@ -39,6 +39,7 @@ interface CascadeRetryData {
   invoiceId: string;
   amount: number;
   merchantId: string;
+  retryCount?: number;
 }
 
 interface VAExpiryData {
@@ -472,6 +473,7 @@ export class BillingService {
           invoiceId,
           amount,
           merchantId: sub?.merchant_id ?? subscription.merchant_id,
+          retryCount: subscription.retry_count,
         },
         {
           delay: shouldRetry ? nextAttempt.getTime() - Date.now() : 5000,
@@ -517,7 +519,7 @@ export const BillingWorker = process.env.REDIS_URL
             invoiceId: data.invoiceId,
             amount: data.amount,
             paymentMethodToken: paymentMethod.nomba_token,
-            idempotencyKey: `billing:${data.subscriptionId}:retry:${Date.now()}`,
+            retryCount: data.retryCount,
           });
           break;
         }

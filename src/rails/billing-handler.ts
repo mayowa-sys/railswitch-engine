@@ -1,4 +1,4 @@
-import { SubscriptionWrapper, type ProcessEventResult } from '../wrapper/subscription-wrapper.js';
+import { SubscriptionWrapper } from '../wrapper/subscription-wrapper.js';
 import { RailOrchestrator } from './orchestrator.js';
 import type { SubscriptionContext } from '../state-machines/subscription.js';
 
@@ -34,19 +34,13 @@ export class BillingHandler {
       idempotencyKey: `${idempotencyKey}:cycle`,
     });
 
-    if (cycleResult.cached) {
-      return this.handleCachedCycle(cycleResult);
+    // Only the call that started this charge may reach the card. Otherwise another
+    // one is already charging, or the customer has just paused or cancelled.
+    if (!cycleResult.transitioned) {
+      return { status: 'already_processing', state: cycleResult.state, context: cycleResult.context };
     }
 
     return this.attemptCharge(subscriptionId, invoiceId, paymentMethodToken, amount, cycleResult.context, idempotencyKey);
-  }
-
-  private handleCachedCycle(result: ProcessEventResult): BillingResult {
-    const state = result.state;
-    if (state === 'active' || state === 'trialing' || state === 'paused') {
-      return { status: 'paid', state, context: result.context };
-    }
-    return { status: 'already_processing', state, context: result.context };
   }
 
   async retry(input: BillingInput): Promise<BillingResult> {
@@ -58,15 +52,11 @@ export class BillingHandler {
       idempotencyKey: `${idempotencyKey}:retry`,
     });
 
-    if (retryResult.cached) {
-      return this.handleCachedCycle(retryResult);
+    if (!retryResult.transitioned) {
+      return { status: 'already_processing', state: retryResult.state, context: retryResult.context };
     }
 
-    if (retryResult.state === 'charging') {
-      return this.attemptCharge(subscriptionId, invoiceId, paymentMethodToken, amount, retryResult.context, idempotencyKey);
-    }
-
-    return { status: 'already_processing', state: retryResult.state, context: retryResult.context };
+    return this.attemptCharge(subscriptionId, invoiceId, paymentMethodToken, amount, retryResult.context, idempotencyKey);
   }
 
   private async attemptCharge(

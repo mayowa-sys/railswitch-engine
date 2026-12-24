@@ -67,7 +67,7 @@ describe('a part-paid cycle', () => {
     const res = await call('post', `/v1/recovery/${sub}/retry-now`);
     expect([res.status, res.body.error?.code]).toEqual([409, 'PAYMENT_UNDER_REVIEW']);
     await createCascadeCoordinator(mer).processRetry({
-      subscriptionId: sub, invoiceId: inv, amount: 5000, paymentMethodToken: 'tok_good', idempotencyKey: `part:${sub}`,
+      subscriptionId: sub, invoiceId: inv, amount: 5000, paymentMethodToken: 'tok_good', retryCount: 1,
     });
     expect(charge).not.toHaveBeenCalled();
     expect(await state()).toBe('retrying');

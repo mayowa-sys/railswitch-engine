@@ -21,6 +21,7 @@ import { eq } from 'drizzle-orm';
 import { dispatchWebhookEvent } from '../webhooks/webhook-dispatcher.js';
 import { emitWebhooks } from '../webhooks/emitter.js';
 import { isUnderReview } from '../invoices/receipts.js';
+import { retryKey } from '../subscriptions/renewal-key.js';
 
 /** States in which the customer still owes money for the current cycle. */
 const AWAITING_PAYMENT_STATES = new Set([
@@ -91,10 +92,11 @@ export class CascadeCoordinator {
     invoiceId: string;
     amount: number;
     paymentMethodToken: string;
-    idempotencyKey: string;
+    /** Which attempt this is. Left out, it is whichever attempt is next. */
+    retryCount?: number;
   }): Promise<Pick<BillingResult, 'status' | 'state'>> {
     const [due] = await db
-      .select({ state: SubscriptionsTable.state, invoice: InvoicesTable })
+      .select({ state: SubscriptionsTable.state, retryCount: SubscriptionsTable.retry_count, invoice: InvoicesTable })
       .from(SubscriptionsTable)
       .innerJoin(InvoicesTable, eq(InvoicesTable.id, SubscriptionsTable.current_invoice_id))
       .where(eq(SubscriptionsTable.id, input.subscriptionId))
@@ -114,7 +116,7 @@ export class CascadeCoordinator {
       invoiceId: input.invoiceId,
       amount: input.amount,
       paymentMethodToken: input.paymentMethodToken,
-      idempotencyKey: input.idempotencyKey,
+      idempotencyKey: retryKey(input.subscriptionId, input.invoiceId, input.retryCount ?? due.retryCount),
     });
 
     // Only a real decline advances the cascade. A retry that fires after the
@@ -232,6 +234,7 @@ export class CascadeCoordinator {
         invoiceId,
         amount,
         merchantId,
+        retryCount,
       },
       { delay: delayMs, jobId: retryJobId(subscriptionId, invoiceId, retryCount) },
     );

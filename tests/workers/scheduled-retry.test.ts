@@ -1,0 +1,113 @@
+// The scheduled card retry, run the way BullMQ runs it. BullMQ can run a job
+// again (for example when a deploy stops the worker mid-charge), so one attempt
+// must reach the card once. Requires a migrated Postgres.
+
+import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
+import { eq } from 'drizzle-orm';
+import { db, pool } from '../../src/db/client.js';
+import { MerchantsTable } from '../../src/schema/merchants.schema.js';
+import { CustomersTable } from '../../src/schema/customers.schema.js';
+import { PlansTable } from '../../src/schema/plans.schema.js';
+import { PaymentMethodsTable } from '../../src/schema/payment_methods.schema.js';
+import { SubscriptionsTable } from '../../src/schema/subscriptions.schema.js';
+import { InvoicesTable } from '../../src/schema/invoices.schema.js';
+import { MockNombaClient } from '../../src/rails/mock-nomba-client.js';
+import type { ChargeResult } from '../../src/rails/nomba-client.js';
+
+type Job = { name: string; data: Record<string, unknown> };
+const bull = vi.hoisted(() => {
+  process.env.REDIS_URL ??= 'redis://unused'; // the worker only starts when this is set
+  return { run: undefined as unknown as (job: unknown) => Promise<void>, queued: [] as unknown[] };
+});
+vi.mock('bullmq', () => ({
+  Worker: class { constructor(_name: string, run: typeof bull.run) { bull.run = run; } },
+  Queue: class {
+    async add(name: string, data: object) { bull.queued.push({ name, data }); }
+    async getJob() { return undefined; }
+  },
+}));
+vi.mock('../../src/webhooks/emitter.js', () => ({ emitWebhooks: vi.fn(async () => undefined) }));
+await import('../../src/workers/billing.worker.js');
+
+const run = Date.now().toString(36);
+const [mer, cus, pln] = ['mer', 'cus', 'pln'].map((p) => `${p}_sched${run}`) as [string, string, string];
+const declined: ChargeResult = {
+  status: 'failed', reason: 'insufficient_funds', retryable: true, processedAt: '2026-12-24T10:00:00Z', attemptRef: 'att_1',
+};
+let n = 0;
+
+beforeAll(async () => {
+  await db.insert(MerchantsTable).values({ id: mer, name: 'S', email: `s+${run}@sched.test`, company: 'S', password_hash: 'x' });
+  await db.insert(CustomersTable).values({ id: cus, merchant_id: mer, email: 'ada@sched.test' });
+  await db.insert(PlansTable).values({ id: pln, merchant_id: mer, name: 'Gym', amount: 5000, interval: 'monthly', interval_count: 1 });
+  await db.insert(PaymentMethodsTable).values({
+    customer_id: cus, merchant_id: mer, type: 'card', nomba_token: 'tok_good',
+    last4: '4242', brand: 'visa', exp_month: '12', exp_year: '2030', is_default: true,
+  });
+});
+beforeEach(() => {
+  vi.restoreAllMocks();
+  bull.queued.length = 0;
+});
+afterAll(() => pool.end());
+
+/** A subscription waiting for its first card retry, and the job that will run it. */
+async function setup() {
+  const sub = `sub_sched${run}${n}`;
+  const inv = `inv_sched${run}${n++}`;
+  await db.insert(SubscriptionsTable).values({
+    id: sub, merchant_id: mer, customer_id: cus, plan_id: pln, state: 'retrying', retry_count: 1,
+    policy: { maxRetries: 3, ussdEnabled: false, graceHours: 72, baseDelayMinutes: 60, maxDelayHours: 72 },
+    current_period_start: new Date(), current_period_end: new Date(Date.now() + 30 * 86_400_000),
+  });
+  await db.insert(InvoicesTable).values({ id: inv, merchant_id: mer, subscription_id: sub, amount: '5000', due_date: new Date() });
+  await db.update(SubscriptionsTable).set({ current_invoice_id: inv }).where(eq(SubscriptionsTable.id, sub));
+  const job: Job = { name: 'cascade_retry', data: { subscriptionId: sub, invoiceId: inv, amount: 5000, merchantId: mer, retryCount: 1 } };
+  const row = async () => (await db.select().from(SubscriptionsTable).where(eq(SubscriptionsTable.id, sub)))[0]!;
+  const nextJob = () => bull.queued.filter((j) => (j as Job).name === 'cascade_retry').at(-1);
+  return { job, row, nextJob };
+}
+
+describe('a scheduled card retry', () => {
+  it('charges once when the job runs again while its charge is still in flight', async () => {
+    let answer!: (r: ChargeResult) => void;
+    const charge = vi.spyOn(MockNombaClient.prototype, 'chargeCard')
+      .mockImplementation(() => new Promise((resolve) => { answer = resolve; }));
+    const { job, row } = await setup();
+
+    const first = bull.run(job);
+    await vi.waitFor(() => expect(charge).toHaveBeenCalledTimes(1));
+    const again = bull.run(job);
+    await Promise.race([again, vi.waitFor(() => expect(charge).toHaveBeenCalledTimes(2))]);
+    expect(charge).toHaveBeenCalledTimes(1);
+
+    answer({ status: 'succeeded', chargeId: 'chg_1', amount: 5000, currency: 'NGN', processedAt: '2026-12-24T10:00:00Z' });
+    await Promise.all([first, again]);
+    expect((await row()).state).toBe('active');
+  });
+
+  it("doesn't bring the next attempt forward when an old job runs again", async () => {
+    const charge = vi.spyOn(MockNombaClient.prototype, 'chargeCard').mockResolvedValue(declined);
+    const { job, row, nextJob } = await setup();
+    await bull.run(job);
+    expect(await row()).toMatchObject({ state: 'retrying', retry_count: 2 });
+
+    await bull.run(job);
+    expect(charge).toHaveBeenCalledTimes(1);
+
+    // The next attempt is a new charge, with its own reference.
+    await bull.run(nextJob());
+    expect(charge).toHaveBeenCalledTimes(2);
+    expect(new Set(charge.mock.calls.map(([c]) => c.merchantTxRef)).size).toBe(2);
+  });
+
+  it('still charges on the promised day when another retry was declined first', async () => {
+    const charge = vi.spyOn(MockNombaClient.prototype, 'chargeCard').mockResolvedValueOnce(declined);
+    const { job, row } = await setup();
+    const promise: Job = { ...job, data: { ...job.data, retryCount: undefined } };
+    await bull.run(job);
+    await bull.run(promise);
+    expect(charge).toHaveBeenCalledTimes(2);
+    expect((await row()).state).toBe('active');
+  });
+});

@@ -62,6 +62,11 @@ export interface ProcessEventResult {
   context: SubscriptionContext;
   /** True if the result came from the idempotency cache. */
   cached: boolean;
+  /**
+   * True if this call moved the subscription to a new state. Check it before any
+   * side effect such as a charge: the state alone may be another call's work.
+   */
+  transitioned: boolean;
 }
 
 export class SubscriptionWrapper {
@@ -88,7 +93,7 @@ export class SubscriptionWrapper {
       const cached = await this.repo.findProcessedEvent(tx, subscriptionId, idempotencyKey);
       if (cached) {
         this.logger.info('idempotent replay', { subscriptionId, idempotencyKey });
-        return { state: cached.state, context: cached.context, cached: true };
+        return { state: cached.state, context: cached.context, cached: true, transitioned: false };
       }
 
       // 2. Load with row lock
@@ -144,7 +149,7 @@ export class SubscriptionWrapper {
       const result: ProcessedEventResult = { state: newState, context: newContext };
       await this.repo.recordProcessedEvent(tx, subscriptionId, idempotencyKey, result);
 
-      return { state: newState, context: newContext, cached: false };
+      return { state: newState, context: newContext, cached: false, transitioned: newState !== fromState };
     });
   }
 }

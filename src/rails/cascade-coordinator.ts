@@ -24,6 +24,7 @@ import { dispatchWebhookEvent } from '../webhooks/webhook-dispatcher.js';
 import { emitWebhooks } from '../webhooks/emitter.js';
 import { amountDue, isUnderReview, markPaidByCard } from '../invoices/receipts.js';
 import { retryKey } from '../subscriptions/renewal-key.js';
+import { readPromise } from '../recovery/promise-to-pay.js';
 
 /** States in which the customer still owes money for the current cycle. */
 const AWAITING_PAYMENT_STATES = new Set([
@@ -98,7 +99,7 @@ export class CascadeCoordinator {
     retryCount?: number;
   }): Promise<Pick<BillingResult, 'status' | 'state'>> {
     const [due] = await db
-      .select({ state: SubscriptionsTable.state, retryCount: SubscriptionsTable.retry_count, invoice: InvoicesTable })
+      .select({ subscription: SubscriptionsTable, invoice: InvoicesTable })
       .from(SubscriptionsTable)
       .innerJoin(InvoicesTable, eq(InvoicesTable.id, SubscriptionsTable.current_invoice_id))
       .where(eq(SubscriptionsTable.id, input.subscriptionId))
@@ -108,9 +109,24 @@ export class CascadeCoordinator {
       this.logger.warn('Retry skipped; the invoice is not waiting for a card payment', {
         subscriptionId: input.subscriptionId,
         invoiceId: input.invoiceId,
-        state: due?.state,
+        state: due?.subscription.state,
       });
-      return { status: 'already_processing', state: due?.state ?? 'not_found' };
+      return { status: 'already_processing', state: due?.subscription.state ?? 'not_found' };
+    }
+    const { subscription } = due;
+    const attempt = input.retryCount ?? subscription.retry_count;
+
+    // This attempt was already declined, and BullMQ is running its job again because
+    // the worker stopped. Make sure the next one was queued. The job id allows only
+    // one, and a payday promise replaces it.
+    if (subscription.state === 'retrying' && attempt < subscription.retry_count) {
+      if (!readPromise(subscription.metadata)) {
+        await this.scheduleRetry(
+          subscription.id, input.invoiceId, input.amount, subscription.retry_count,
+          subscription.policy as DunningPolicy, subscription.merchant_id,
+        );
+      }
+      return { status: 'already_processing', state: subscription.state };
     }
 
     const result = await this.billingHandler.retry({
@@ -118,7 +134,7 @@ export class CascadeCoordinator {
       invoiceId: input.invoiceId,
       amount: input.amount,
       paymentMethodToken: input.paymentMethodToken,
-      idempotencyKey: retryKey(input.subscriptionId, input.invoiceId, input.retryCount ?? due.retryCount),
+      idempotencyKey: retryKey(input.subscriptionId, input.invoiceId, attempt),
     });
 
     // Only a real decline advances the cascade. A retry that fires after the
@@ -405,7 +421,9 @@ export class CascadeCoordinator {
         idempotencyKey: `cascade:va_expired:${invoiceId}`,
       });
 
-      if (result.transitioned && result.state === 'whatsapp_fallback') {
+      // Not only when this run changed the state: an earlier one may have stopped
+      // right after that. The next step knows whether it has already been done.
+      if (result.state === 'whatsapp_fallback') {
         await this.initiateWhatsAppFallback(subscriptionId, invoiceId);
       }
     } catch (err) {
@@ -426,7 +444,11 @@ export class CascadeCoordinator {
         .where(eq(SubscriptionsTable.id, subscriptionId))
         .limit(1);
 
-      if (!sub) return;
+      if (!sub || sub.state !== 'whatsapp_fallback') return;
+
+      // The timer is queued last, so if it exists this step has already finished.
+      const graceJobId = `grace-${subscriptionId}-${invoiceId}`;
+      if (await BillingsQueue?.getJob(graceJobId)) return;
 
       await this.orchestrator.sendWhatsAppRecovery({
         context: {
@@ -438,14 +460,14 @@ export class CascadeCoordinator {
           retryCount: sub.retry_count,
         },
         invoiceId,
-      });
+      }).catch((err) => this.logger.error('WhatsApp message failed', err as Error, { subscriptionId }));
 
       const graceHours = sub.policy?.graceHours ?? 72;
       if (BillingsQueue) {
         await BillingsQueue.add(
           'grace_expiry_check',
           { subscriptionId, merchantId: sub.merchant_id, invoiceId },
-          { delay: graceHours * 60 * 60 * 1000 },
+          { delay: graceHours * 60 * 60 * 1000, jobId: graceJobId },
         );
       }
 

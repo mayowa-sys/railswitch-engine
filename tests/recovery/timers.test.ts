@@ -10,9 +10,22 @@ import { PlansTable } from '../../src/schema/plans.schema.js';
 import { SubscriptionsTable } from '../../src/schema/subscriptions.schema.js';
 import { InvoicesTable } from '../../src/schema/invoices.schema.js';
 import { RailOrchestrator } from '../../src/rails/orchestrator.js';
+import { SubscriptionWrapper } from '../../src/wrapper/subscription-wrapper.js';
+import { DrizzleSubscriptionRepository } from '../../src/db/drizzle-repository.js';
 import { createCascadeCoordinator } from '../../src/rails/billing-handler-dependencies.js';
 
-const queue = vi.hoisted(() => ({ add: vi.fn(async (_name: string, _data: object) => undefined), getJob: vi.fn() }));
+// Like BullMQ, adding a job whose id already exists does nothing.
+const queue = vi.hoisted(() => {
+  const jobs = new Map<string, [name: string, data: object]>();
+  return {
+    jobs,
+    add: async (name: string, data: object, opts: { jobId?: string } = {}) => {
+      const id = opts.jobId ?? `auto-${jobs.size}`;
+      if (!jobs.has(id)) jobs.set(id, [name, data]);
+    },
+    getJob: async (id: string) => jobs.get(id),
+  };
+});
 vi.mock('../../src/queues/billings.queue.js', () => ({ BillingsQueue: queue }));
 
 const run = Date.now().toString(36);
@@ -26,7 +39,7 @@ beforeAll(async () => {
 });
 beforeEach(() => {
   vi.restoreAllMocks();
-  queue.add.mockClear();
+  queue.jobs.clear();
 });
 afterAll(() => pool.end());
 
@@ -48,8 +61,14 @@ async function setup(state: State) {
     reminder: vi.spyOn(RailOrchestrator.prototype, 'sendDunningReminder').mockResolvedValue(undefined),
     message: vi.spyOn(RailOrchestrator.prototype, 'sendWhatsAppRecovery').mockResolvedValue(undefined),
     timers: createCascadeCoordinator(mer),
+    /** The worker saved the new state and then stopped, so nothing else happened. */
+    stopAfterSaving: () =>
+      new SubscriptionWrapper({ repo: new DrizzleSubscriptionRepository(db, mer) }).processEvent({
+        subscriptionId: sub, event: { type: 'VA_EXPIRED' }, idempotencyKey: `cascade:va_expired:${inv}`,
+      }),
   };
 }
+const graceTimers = () => [...queue.jobs.values()].filter(([name]) => name === 'grace_expiry_check').map(([, data]) => data);
 
 describe('when the grace period ends', () => {
   it('reminds a customer who still owes, once', async () => {
@@ -77,9 +96,7 @@ describe('when the grace period ends', () => {
   it('is told which cycle it was started for', async () => {
     const t = await setup('whatsapp_fallback');
     await t.timers.initiateWhatsAppFallback(t.sub, t.inv);
-    expect(queue.add.mock.calls.map(([name, data]) => [name, data])).toEqual([
-      ['grace_expiry_check', { subscriptionId: t.sub, merchantId: mer, invoiceId: t.inv }],
-    ]);
+    expect(graceTimers()).toEqual([{ subscriptionId: t.sub, merchantId: mer, invoiceId: t.inv }]);
   });
 });
 
@@ -90,6 +107,31 @@ describe('when a transfer account expires', () => {
     await t.timers.handleVAExpiry(t.sub, t.inv, mer);
     expect(await t.state()).toBe('whatsapp_fallback');
     expect(t.message).toHaveBeenCalledTimes(1);
+    expect(graceTimers()).toHaveLength(1);
+  });
+
+  it('finishes the step when the worker stopped right after saving the state', async () => {
+    const t = await setup('va_fallback');
+    await t.stopAfterSaving();
+    await t.timers.handleVAExpiry(t.sub, t.inv, mer);
+    expect(t.message).toHaveBeenCalledTimes(1);
+    expect(graceTimers()).toHaveLength(1);
+  });
+
+  it("doesn't message a customer who paid before the timer ran again", async () => {
+    const t = await setup('va_fallback');
+    await t.stopAfterSaving();
+    await db.update(SubscriptionsTable).set({ state: 'active' }).where(eq(SubscriptionsTable.id, t.sub));
+    await t.timers.handleVAExpiry(t.sub, t.inv, mer);
+    expect(t.message).not.toHaveBeenCalled();
+    expect(graceTimers()).toEqual([]);
+  });
+
+  it('still starts the grace period when the message fails to send', async () => {
+    const t = await setup('va_fallback');
+    t.message.mockRejectedValue(new Error('WhatsApp is down'));
+    await t.timers.handleVAExpiry(t.sub, t.inv, mer);
+    expect(graceTimers()).toHaveLength(1);
   });
 
   it("doesn't expire the account of the next cycle", async () => {

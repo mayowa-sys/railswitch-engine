@@ -25,12 +25,15 @@ import type { ChargeResult } from '../../src/rails/nomba-client.js';
 type Job = { name: string; data: Record<string, unknown> };
 const bull = vi.hoisted(() => {
   process.env.REDIS_URL ??= 'redis://unused'; // the worker only starts when this is set
-  return { run: undefined as unknown as (job: unknown) => Promise<void>, queued: [] as unknown[] };
+  return { run: undefined as unknown as (job: unknown) => Promise<void>, queued: [] as { id?: string; name: string; data: object }[] };
 });
 vi.mock('bullmq', () => ({
   Worker: class { constructor(_name: string, run: typeof bull.run) { bull.run = run; } },
   Queue: class {
-    async add(name: string, data: object) { bull.queued.push({ name, data }); }
+    // Like BullMQ, adding a job whose id already exists does nothing.
+    async add(name: string, data: object, opts: { jobId?: string } = {}) {
+      if (!opts.jobId || !bull.queued.some((j) => j.id === opts.jobId)) bull.queued.push({ id: opts.jobId, name, data });
+    }
     async getJob() { return undefined; }
   },
 }));
@@ -77,7 +80,7 @@ async function setup() {
   await db.update(SubscriptionsTable).set({ current_invoice_id: inv }).where(eq(SubscriptionsTable.id, sub));
   const job: Job = { name: 'cascade_retry', data: { subscriptionId: sub, invoiceId: inv, amount: 5000, merchantId: mer, retryCount: 1 } };
   const row = async () => (await db.select().from(SubscriptionsTable).where(eq(SubscriptionsTable.id, sub)))[0]!;
-  const nextJob = () => bull.queued.filter((j) => (j as Job).name === 'cascade_retry').at(-1);
+  const nextJob = () => bull.queued.filter((j) => j.name === 'cascade_retry').at(-1);
   const invoices = () => db.select().from(InvoicesTable).where(eq(InvoicesTable.subscription_id, sub));
   return { sub, inv, job, row, nextJob, invoices };
 }
@@ -113,6 +116,32 @@ describe('a scheduled card retry', () => {
     await bull.run(nextJob());
     expect(charge).toHaveBeenCalledTimes(2);
     expect(new Set(charge.mock.calls.map(([c]) => c.merchantTxRef)).size).toBe(2);
+  });
+
+  it('queues the next attempt if the worker stopped before doing so', async () => {
+    const charge = vi.spyOn(MockNombaClient.prototype, 'chargeCard').mockResolvedValue(declined);
+    const { job, nextJob } = await setup();
+    await bull.run(job);
+    const next = nextJob();
+    bull.queued.length = 0; // it never got as far as the queue
+
+    await bull.run(job);
+    expect(nextJob()).toEqual(next);
+    await bull.run(job);
+    expect(bull.queued).toHaveLength(1);
+    expect(charge).toHaveBeenCalledTimes(1);
+  });
+
+  it('leaves a payday promise in place when an old job runs again', async () => {
+    vi.spyOn(MockNombaClient.prototype, 'chargeCard').mockResolvedValue(declined);
+    const { sub, inv, job } = await setup();
+    await bull.run(job);
+    bull.queued.length = 0; // the promise replaced the scheduled retry
+    await db.update(SubscriptionsTable)
+      .set({ metadata: { promise_to_pay: { date: '2027-01-25', invoice_id: inv, job_id: `promise-${sub}-${inv}`, created_at: '' } } })
+      .where(eq(SubscriptionsTable.id, sub));
+    await bull.run(job);
+    expect(bull.queued).toEqual([]);
   });
 
   it('still charges on the promised day when another retry was declined first', async () => {

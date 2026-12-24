@@ -42,6 +42,12 @@ describe('MockNombaClient', () => {
       }
     });
 
+    it('declines every charge on a test-card token, whatever the merchantTxRef', async () => {
+      const result = await client.chargeCard(chargeOpts({ token: 'tok_insufficient_demo', merchantTxRef: 'sub_1:retry:2' }));
+      expect(result.status).toBe('failed');
+      if (result.status === 'failed') expect(result.reason).toBe('insufficient_funds');
+    });
+
     it('returns card_expired (non-retryable) when merchantTxRef contains "expired"', async () => {
       const result = await client.chargeCard(chargeOpts({ merchantTxRef: 'sub_1:expired:1' }));
       expect(result.status).toBe('failed');

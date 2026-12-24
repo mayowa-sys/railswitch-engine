@@ -23,6 +23,9 @@
 // charging   -- CHARGE_FAILED + retryable + retries_remaining --> retrying
 // charging   -- CHARGE_FAILED + (!retryable || exhausted)     --> va_fallback
 // retrying   -- RETRY_DUE                                     --> charging  (loop)
+// retrying   -- TRANSFER_REQUESTED (customer opts for transfer) --> va_fallback
+// retrying | va_fallback -- SKIP_CYCLE_REQUESTED (skip unpaid cycle) --> paused
+//   (a plain PAUSE_REQUESTED stays unreachable mid-cascade: it implies a paid period)
 // va_fallback   -- VA_EXPIRED + ussdEnabled                   --> ussd_fallback
 // va_fallback   -- VA_EXPIRED + !ussdEnabled                  --> whatsapp_fallback (tri-rail)
 // ussd_fallback -- USSD_TIMEOUT                               --> whatsapp_fallback
@@ -92,6 +95,10 @@ export type SubscriptionEvent =
   // Retry pipeline
   | { type: 'RETRY_DUE' }
   | { type: 'RETRIES_EXHAUSTED' }
+  // The customer asked to pay by bank transfer instead of waiting for card retries
+  | { type: 'TRANSFER_REQUESTED'; actor: Actor }
+  // The customer skips the unpaid cycle and pauses (no proration: nothing was paid)
+  | { type: 'SKIP_CYCLE_REQUESTED'; actor: Actor }
 
   // VA pipeline
   | { type: 'VA_CREATED'; vaId: string; expiresAt: string }
@@ -243,6 +250,9 @@ export const subscriptionMachine = setup({
       on: {
         RETRY_DUE: { target: 'charging' },
         RETRIES_EXHAUSTED: { target: 'va_fallback' },
+        TRANSFER_REQUESTED: { target: 'va_fallback' },
+        // The customer skips this unpaid cycle and pauses instead of paying it.
+        SKIP_CYCLE_REQUESTED: { target: 'paused' },
         CANCEL_REQUESTED: { target: 'cancelled' },
         REFUND_REQUESTED: { target: 'refunded' },
       },
@@ -251,6 +261,7 @@ export const subscriptionMachine = setup({
     va_fallback: {
       on: {
         VA_CREATED: { actions: 'recordVA' },
+        SKIP_CYCLE_REQUESTED: { target: 'paused' },
         VA_CREDITED: {
           target: 'active',
           actions: 'resetRetryCount',

@@ -19,6 +19,7 @@ import { authRouter } from './routes/auth.js';
 import { auditRouter } from './routes/audit.js';
 import { webhookManagementRouter } from './routes/webhook_management.js';
 import { portalRouter } from './routes/portal.js';
+import { recoveryRouter } from './routes/recovery.js';
 import { merchantActionsRouter } from './routes/merchant-actions.js';
 import { aiRouter } from './routes/ai.js';
 
@@ -91,6 +92,7 @@ app.use('/v1/payment-methods', ...tenant, paymentMethodsRouter);
 app.use('/v1/audit-logs', ...tenant, auditRouter);
 app.use('/v1/webhooks', ...tenant, webhookManagementRouter);
 app.use('/v1/actions', ...tenant, merchantActionsRouter);
+app.use('/v1/recovery', ...tenant, recoveryRouter);
 app.use('/v1/ai', ...tenant, aiRouter);
 
 app.use((_req: Request, res: Response) => {

@@ -14,6 +14,8 @@
 //   "network"       -> failed, network_error, retryable=true
 //   "limit"         -> failed, limit_exceeded, retryable=true
 // (no match)        -> success (default to happy path)
+// The same substrings in the card token decline every charge on that card
+// (test cards, e.g. "tok_insufficient_demo").
 //
 // USSD: throws UnsupportedRailError if constructed with { ussdAvailable: false }.
 
@@ -71,7 +73,6 @@ export class MockNombaClient implements NombaClient {
 
   async chargeCard(opts: ChargeCardOptions): Promise<ChargeResult> {
     const { token, amount, currency, customerId, merchantTxRef } = opts;
-    void token;
     void currency;
     void customerId;
 
@@ -79,7 +80,9 @@ export class MockNombaClient implements NombaClient {
     const cached = this.seenCharges.get(merchantTxRef);
     if (cached) return cached;
 
-    const failure = FAILURE_PATTERNS.find((p) => merchantTxRef.includes(p.match));
+    // Test cards work like processor test cards: a token such as
+    // "tok_insufficient_demo" always declines with that reason.
+    const failure = FAILURE_PATTERNS.find((p) => merchantTxRef.includes(p.match) || token.includes(p.match));
     const processedAt = this.now().toISOString();
 
     const result: ChargeResult = failure

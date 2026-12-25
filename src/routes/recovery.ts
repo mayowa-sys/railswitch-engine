@@ -265,6 +265,16 @@ recoveryRouter.post('/:id/retry-now', async (req: Request, res: Response) => {
       retryCount: sub.retry_count,
     });
 
+    // This request never reached the card, so it must not say the card was declined.
+    if (result.status === 'already_processing' && result.state !== 'active') {
+      res.status(409).json({
+        error: result.state === 'charging'
+          ? { code: 'CHARGE_IN_PROGRESS', message: 'Another charge for this cycle is in progress, so the card was not charged again' }
+          : { code: 'NOT_CHARGED', message: 'This cycle is no longer waiting for a card payment, so the card was not charged' },
+      });
+      return;
+    }
+
     res.json({
       subscription_id: sub.id,
       outcome: result.status === 'paid' ? 'paid' : result.state === 'active' ? 'already_paid' : 'declined',

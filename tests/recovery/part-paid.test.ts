@@ -85,6 +85,19 @@ describe('a part-paid cycle', () => {
     expect(await state()).toBe('retrying');
   });
 
+  it('is not reported as declined when the money arrives just before the charge', async () => {
+    const charge = vi.spyOn(MockNombaClient.prototype, 'chargeCard');
+    const { sub, inv } = await setup('retrying', '0');
+    // The queue is asked after the request has checked the invoice, and before the charge.
+    queue.getJob.mockImplementationOnce(async () => {
+      await db.update(InvoicesTable).set({ amount_paid: '3000' }).where(eq(InvoicesTable.id, inv));
+      return undefined;
+    });
+    const res = await call('post', `/v1/recovery/${sub}/retry-now`);
+    expect([res.status, res.body.error?.code]).toEqual([409, 'NOT_CHARGED']);
+    expect(charge).not.toHaveBeenCalled();
+  });
+
   it('is still charged when nothing has arrived (control)', async () => {
     const charge = vi.spyOn(MockNombaClient.prototype, 'chargeCard');
     const { sub, state } = await setup('retrying', '0');
@@ -164,5 +177,38 @@ describe('a part-paid cycle', () => {
     const [invoice] = await db.select().from(InvoicesTable).where(eq(InvoicesTable.id, inv));
     expect(invoice).toMatchObject({ status: 'paid', amount_paid: '3000.00' });
     expect(email.mock.calls.map(([e]) => e.amount)).toEqual([3000]); // what we really received
+  });
+});
+
+describe('two requests to retry the card at once', () => {
+  it('charge it once, and the other is told a charge is in progress, not that it was declined', async () => {
+    const { sub, state } = await setup('retrying', '0');
+    // Hold both until each has read the subscription as waiting for a retry.
+    let arrived = 0;
+    let release!: () => void;
+    const both = new Promise<void>((resolve) => (release = resolve));
+    const wait = async () => {
+      if (++arrived === 2) release();
+      await both;
+      return undefined;
+    };
+    queue.getJob.mockImplementationOnce(wait).mockImplementationOnce(wait);
+    // The charge finishes only after the other request has been answered.
+    let finish!: () => void;
+    const answered = new Promise<void>((resolve) => (finish = resolve));
+    const charge = vi.spyOn(MockNombaClient.prototype, 'chargeCard').mockImplementation(async () => {
+      await answered;
+      return { status: 'succeeded', chargeId: `ch_${sub}`, processedAt: '2026-12-25T10:00:00Z' };
+    });
+
+    const requests = [1, 2].map(() => call('post', `/v1/recovery/${sub}/retry-now`).then((res) => res));
+    const first = await Promise.race(requests);
+    finish();
+    const replies = await Promise.all(requests);
+
+    expect([first.status, first.body.error?.code]).toEqual([409, 'CHARGE_IN_PROGRESS']);
+    expect(replies.map((r) => r.body.outcome).filter(Boolean)).toEqual(['paid']);
+    expect(charge).toHaveBeenCalledTimes(1);
+    expect(await state()).toBe('active');
   });
 });

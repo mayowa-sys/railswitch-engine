@@ -5,10 +5,13 @@ import request from 'supertest';
 import { randomBytes } from 'node:crypto';
 import { eq } from 'drizzle-orm';
 import { app } from '../../src/app.js';
+import { serve } from '../support/serve.js';
 import { db } from '../../src/db/client.js';
 import { hashApiKey } from '../../src/middleware/api-key.js';
 import { ApiKeysTable } from '../../src/schema/api_keys.schema.js';
 import { MerchantsTable } from '../../src/schema/merchants.schema.js';
+
+const server = await serve(app);
 
 const run = Date.now().toString(36);
 const merchantId = `mer_auth${run}`;
@@ -45,28 +48,28 @@ afterAll(async () => {
 
 describe('API key authentication', () => {
   it('rejects requests without a key', async () => {
-    const res = await request(app).get('/v1/plans');
+    const res = await request(server).get('/v1/plans');
     expect(res.status).toBe(401);
   });
 
   it('rejects malformed keys', async () => {
-    const res = await request(app).get('/v1/plans').set('Authorization', 'Bearer not-a-key');
+    const res = await request(server).get('/v1/plans').set('Authorization', 'Bearer not-a-key');
     expect(res.status).toBe(401);
   });
 
   it('rejects unknown keys with a valid shape', async () => {
-    const res = await request(app).get('/v1/plans').set('Authorization', `Bearer ${newKey()}`);
+    const res = await request(server).get('/v1/plans').set('Authorization', `Bearer ${newKey()}`);
     expect(res.status).toBe(401);
   });
 
   it('rejects revoked keys', async () => {
-    const res = await request(app).get('/v1/plans').set('Authorization', `Bearer ${revokedKey}`);
+    const res = await request(server).get('/v1/plans').set('Authorization', `Bearer ${revokedKey}`);
     expect(res.status).toBe(401);
     expect(res.body.error.message).toMatch(/revoked/);
   });
 
   it('accepts a live key and scopes the request to its merchant', async () => {
-    const res = await request(app).get('/v1/plans').set('Authorization', `Bearer ${liveKey}`);
+    const res = await request(server).get('/v1/plans').set('Authorization', `Bearer ${liveKey}`);
     expect(res.status).toBe(200);
   });
 
@@ -89,7 +92,7 @@ describe('API key authentication', () => {
       type: 'test',
     });
     try {
-      const res = await request(app).get('/v1/plans').set('Authorization', `Bearer ${key}`);
+      const res = await request(server).get('/v1/plans').set('Authorization', `Bearer ${key}`);
       expect(res.status).toBe(200);
     } finally {
       await db.delete(ApiKeysTable).where(eq(ApiKeysTable.merchant_id, trickyId));
@@ -98,13 +101,13 @@ describe('API key authentication', () => {
   });
 
   it('keeps register and login public', async () => {
-    const res = await request(app).post('/v1/auth/login').send({ email: 'nobody@test.dev', password: 'wrong-password' });
+    const res = await request(server).post('/v1/auth/login').send({ email: 'nobody@test.dev', password: 'wrong-password' });
     expect(res.status).toBe(401);
     expect(res.body.error.message).toMatch(/email or password/);
   });
 
   it('returns JSON 404 for unknown routes', async () => {
-    const res = await request(app).get('/internal/v1/plans');
+    const res = await request(server).get('/internal/v1/plans');
     expect(res.status).toBe(404);
   });
 });

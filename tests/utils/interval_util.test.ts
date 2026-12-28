@@ -24,6 +24,11 @@ describe("getNextBillingDate", () => {
       const expected = new Date(ref.getTime() + 14 * 86_400_000);
       expect(result.toISOString()).toBe(expected.toISOString());
     });
+
+    it("handles year boundary", () => {
+      const result = getNextBillingDate(new Date("2026-12-28T00:00:00Z"), "weekly", 1);
+      expect(result.toISOString()).toBe("2027-01-04T00:00:00.000Z");
+    });
   });
 
   describe("monthly", () => {

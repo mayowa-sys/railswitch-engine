@@ -24,7 +24,9 @@ import { DrizzleSubscriptionRepository } from '../db/drizzle-repository.js';
 import { SubscriptionWrapper } from '../wrapper/subscription-wrapper.js';
 import { BillingsQueue } from '../queues/billings.queue.js';
 import { createCascadeCoordinator } from '../rails/billing-handler-dependencies.js';
+import { koboToNaira } from '../rails/nomba-format.js';
 import { retryJobId } from '../rails/cascade-coordinator.js';
+import { amountDue, isUnderReview } from '../invoices/receipts.js';
 import { checkPromiseDate, promiseJobId, readPromise, withoutPromise } from '../recovery/promise-to-pay.js';
 import { GlobalLogger } from '../utils/logger.js';
 
@@ -56,7 +58,14 @@ async function currentInvoice(sub: Sub) {
   return invoice ?? null;
 }
 
-const koboToNaira = (kobo: unknown) => Math.round(Number(kobo ?? 0)) / 100;
+/** Part of the money has arrived, so the card must not be charged for the full amount. */
+function refuseIfUnderReview(invoice: Awaited<ReturnType<typeof currentInvoice>>, res: Response): boolean {
+  if (!isUnderReview(invoice)) return false;
+  res.status(409).json({
+    error: { code: 'PAYMENT_UNDER_REVIEW', message: 'Part of this payment has arrived, so the card will not be charged' },
+  });
+  return true;
+}
 
 async function removeJob(jobId: string): Promise<boolean> {
   if (!BillingsQueue) return false;
@@ -90,7 +99,8 @@ recoveryRouter.get('/:id', async (req: Request, res: Response) => {
       customer_phone: customer?.phone ?? null,
       merchant_name: merchant?.name ?? null,
       plan_name: plan?.name ?? null,
-      amount_due_naira: invoice ? koboToNaira(invoice.amount) : null,
+      // After payment this stays the invoice amount, so a caller can say what was paid.
+      amount_due_naira: invoice ? koboToNaira(invoice.status === 'paid' ? Number(invoice.amount) : amountDue(invoice)) : null,
       failure_reason: sub.last_failure_reason,
       promise_to_pay_date: promise?.date ?? null,
       transfer_account:
@@ -123,6 +133,7 @@ recoveryRouter.post('/:id/promise-to-pay', async (req: Request, res: Response) =
       res.status(409).json({ error: { code: 'NO_OPEN_INVOICE', message: 'No open invoice for this subscription' } });
       return;
     }
+    if (refuseIfUnderReview(invoice, res)) return;
     const date = String(req.body?.date ?? '');
     const check = checkPromiseDate(date, new Date());
     if (!check.ok) {
@@ -140,6 +151,7 @@ recoveryRouter.post('/:id/promise-to-pay', async (req: Request, res: Response) =
     await removeJob(jobId);
     await BillingsQueue.add(
       'cascade_retry',
+      // No attempt number: the promise must still run if another retry comes first.
       { subscriptionId: sub.id, invoiceId: invoice.id, amount: Number(invoice.amount), merchantId: sub.merchant_id },
       { delay: Math.max(0, check.runAt.getTime() - Date.now()), jobId },
     );
@@ -168,6 +180,8 @@ recoveryRouter.post('/:id/transfer-account', async (req: Request, res: Response)
       res.status(409).json({ error: { code: 'NO_OPEN_INVOICE', message: 'No open invoice for this subscription' } });
       return;
     }
+    const due = amountDue(invoice);
+    if (due === 0 && refuseIfUnderReview(invoice, res)) return;
 
     if (sub.state === 'retrying') {
       const wrapper = new SubscriptionWrapper({ repo: new DrizzleSubscriptionRepository(db, sub.merchant_id) });
@@ -193,7 +207,7 @@ recoveryRouter.post('/:id/transfer-account', async (req: Request, res: Response)
       await createCascadeCoordinator(sub.merchant_id).initiateVAFallback(
         sub.id,
         invoice.id,
-        Number(invoice.amount),
+        due,
         sub.merchant_id,
       );
       [sub] = await db.select().from(SubscriptionsTable).where(eq(SubscriptionsTable.id, sub.id)).limit(1);
@@ -207,7 +221,7 @@ recoveryRouter.post('/:id/transfer-account', async (req: Request, res: Response)
       subscription_id: sub.id,
       account_number: sub.va_id,
       bank_name: 'Nomba',
-      amount_naira: koboToNaira(invoice.amount),
+      amount_naira: koboToNaira(due),
       expires_at: sub.va_expires_at?.toISOString() ?? null,
     });
   } catch (err) {
@@ -240,6 +254,7 @@ recoveryRouter.post('/:id/retry-now', async (req: Request, res: Response) => {
       res.status(409).json({ error: { code: 'NO_CARD', message: 'No open invoice or card on file' } });
       return;
     }
+    if (refuseIfUnderReview(invoice, res)) return;
 
     await removeJob(retryJobId(sub.id, invoice.id, sub.retry_count));
     const result = await createCascadeCoordinator(sub.merchant_id).processRetry({
@@ -247,10 +262,18 @@ recoveryRouter.post('/:id/retry-now', async (req: Request, res: Response) => {
       invoiceId: invoice.id,
       amount: Number(invoice.amount),
       paymentMethodToken: method.nomba_token,
-      // One manual retry per attempt number per invoice: a repeated request replays
-      // the same result, and a new cycle (new invoice) gets fresh keys.
-      idempotencyKey: `recovery:retry-now:${sub.id}:${invoice.id}:${sub.retry_count}`,
+      retryCount: sub.retry_count,
     });
+
+    // This request never reached the card, so it must not say the card was declined.
+    if (result.status === 'already_processing' && result.state !== 'active') {
+      res.status(409).json({
+        error: result.state === 'charging'
+          ? { code: 'CHARGE_IN_PROGRESS', message: 'Another charge for this cycle is in progress, so the card was not charged again' }
+          : { code: 'NOT_CHARGED', message: 'This cycle is no longer waiting for a card payment, so the card was not charged' },
+      });
+      return;
+    }
 
     res.json({
       subscription_id: sub.id,

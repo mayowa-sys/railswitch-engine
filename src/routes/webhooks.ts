@@ -5,15 +5,16 @@ import { SubscriptionsTable } from '../schema/subscriptions.schema.js';
 import { ProcessedEventsTable } from '../schema/processed_events.schema.js';
 import { DrizzleSubscriptionRepository } from '../db/drizzle-repository.js';
 import { SubscriptionWrapper } from '../wrapper/subscription-wrapper.js';
-import { eq } from 'drizzle-orm';
+import { and, eq, ne } from 'drizzle-orm';
 import { emitWebhooks } from '../webhooks/emitter.js';
 import { verifyNombaSignature } from '../webhooks/nomba-signature.js';
 import { GlobalLogger } from '../utils/logger.js';
 import { createCascadeCoordinator } from '../rails/billing-handler-dependencies.js';
 import { BillingsQueue } from '../queues/billings.queue.js';
-import { invoiceIdFrom, nairaToKobo } from '../rails/nomba-format.js';
+import { describeDecline, invoiceIdFrom, nairaToKobo } from '../rails/nomba-format.js';
 import { retryJobId } from '../rails/cascade-coordinator.js';
 import { readPromise, withoutPromise } from '../recovery/promise-to-pay.js';
+import { amountDue, invoicedAmount, recordReceipt } from '../invoices/receipts.js';
 
 export const webhooksRouter = Router();
 const logger = new GlobalLogger('WebhookHandler');
@@ -70,11 +71,17 @@ webhooksRouter.post('/nomba', async (req: Request, res: Response) => {
       case 'payment_success': {
         // Route to VA handler if this is a virtual account transfer
         const txnData = (eventData.transaction ?? {}) as Record<string, unknown>;
-        if (txnData.type === 'vact_transfer' || txnData.aliasAccountReference) {
+        if (String(txnData.status ?? 'SUCCESS').toUpperCase() !== 'SUCCESS') {
+          await handlePaymentFailed(eventData, requestId);
+        } else if (txnData.type === 'vact_transfer' || txnData.aliasAccountReference) {
           await handleVAFunded(eventData, requestId);
         } else {
           await handlePaymentSuccess(eventData, requestId);
         }
+        break;
+      }
+      case 'payment_failed': {
+        await handlePaymentFailed(eventData, requestId);
         break;
       }
       case 'virtual_account.funded': {
@@ -82,11 +89,11 @@ webhooksRouter.post('/nomba', async (req: Request, res: Response) => {
         break;
       }
       case 'transfer.success': {
-        logger.info('Transfer succeeded', { requestId, data: eventData });
+        logger.info('Transfer succeeded', { requestId });
         break;
       }
       case 'transfer.failed': {
-        logger.warn('Transfer failed', { requestId, data: eventData });
+        logger.warn('Transfer failed', { requestId });
         break;
       }
       default: {
@@ -105,6 +112,64 @@ webhooksRouter.post('/nomba', async (req: Request, res: Response) => {
 function receivedKobo(transaction: Record<string, unknown>): number | undefined {
   const naira = Number(transaction.transactionAmount ?? NaN);
   return Number.isFinite(naira) ? nairaToKobo(naira) : undefined;
+}
+
+/** Tell the merchant once that money arrived but the bill is still open. */
+async function reportShortPayment(
+  requestId: string,
+  subscription: typeof SubscriptionsTable.$inferSelect,
+  invoice: typeof InvoicesTable.$inferSelect,
+  amountReceived: number,
+) {
+  const amounts = {
+    amount_received: amountReceived,
+    amount_expected: invoicedAmount(invoice),
+    amount_due: amountDue(invoice),
+  };
+  logger.warn('Payment is less than the invoice; cycle left unpaid for a person to review', {
+    subscriptionId: subscription.id,
+    invoiceId: invoice.id,
+    ...amounts,
+  });
+  if (!(await recordProcessed(requestId, subscription))) return;
+  await emitWebhooks({
+    event: 'payment.short',
+    data: { subscription_id: subscription.id, invoice_id: invoice.id, ...amounts },
+    merchant_id: subscription.merchant_id,
+  });
+}
+
+/** A card charge was declined. Continues recovery if the charge itself never told us. */
+async function handlePaymentFailed(eventData: Record<string, unknown>, requestId: string) {
+  const transaction = (eventData.transaction ?? {}) as Record<string, unknown>;
+  const reference = String(((eventData.order ?? {}) as Record<string, unknown>).orderReference ?? '');
+  // A transfer that failed changes nothing: the customer can still send another.
+  if (transaction.type === 'vact_transfer' || !reference) {
+    logger.warn('Payment failed; no card charge to follow up', { requestId, type: transaction.type });
+    return;
+  }
+
+  const [found] = await db
+    .select({ invoice: InvoicesTable, subscription: SubscriptionsTable })
+    .from(InvoicesTable)
+    .innerJoin(SubscriptionsTable, eq(SubscriptionsTable.id, InvoicesTable.subscription_id))
+    .where(eq(InvoicesTable.id, invoiceIdFrom(reference)))
+    .limit(1);
+  if (!found) {
+    logger.warn('payment_failed: no matching invoice', { requestId });
+    return;
+  }
+  const { invoice, subscription } = found;
+
+  if (subscription.state === 'charging' && subscription.current_invoice_id === invoice.id) {
+    await createCascadeCoordinator(subscription.merchant_id).handleDeclineEvent({
+      subscriptionId: subscription.id,
+      invoice,
+      reference,
+      ...describeDecline(transaction.responseCode, transaction.responseCodeMessage ?? transaction.responseMessage ?? transaction.message),
+    });
+  }
+  await recordProcessed(requestId, subscription);
 }
 
 async function handlePaymentSuccess(
@@ -164,77 +229,21 @@ async function handlePaymentSuccess(
   const merchantData = (eventData.merchant ?? {}) as Record<string, unknown>;
   const transaction = (eventData.transaction ?? {}) as Record<string, unknown>;
   const amount = receivedKobo(transaction) ?? Number(merchantData.amount ?? eventData.amount ?? invoice?.amount ?? 0);
-  const txStatus = (transaction.status ?? 'SUCCESS') as string;
 
-  if (txStatus !== 'SUCCESS' && txStatus !== 'success') {
-    // Card charge failed — transition to charging first, then fire CHARGE_FAILED
-    const responseCode = (transaction.responseCode ?? transaction.code ?? '') as string;
-    const message = (transaction.message ?? transaction.responseMessage ?? 'Payment failed') as string;
-    const retryable = ['insufficient_funds', 'network_error', 'limit_exceeded', '51', '52', '54', '61', '91'].includes(responseCode);
-
-    // Ensure we have an invoice — FK on current_invoice_id requires it
-    if (!invoice) {
-      const amount = Number(eventData.amount ?? 0);
-      const [newInvoice] = await db.insert(InvoicesTable).values({
-        merchant_id: subscription.merchant_id,
-        subscription_id: subscription.id,
-        amount: String(amount || 0),
-        currency: 'NGN',
-        status: 'open',
-        due_date: new Date(),
-      }).returning();
-      invoice = newInvoice;
+  if (invoice) {
+    ({ invoice } = await recordReceipt(invoice, subscription, { requestId, amount, unlessPaid: true }));
+    if (invoice.status !== 'paid' && amountDue(invoice) > 0) {
+      await reportShortPayment(requestId, subscription, invoice, amount);
+      return;
     }
-
-    // Step 1: Move subscription to charging state (if not already there)
-    if (subscription.state === 'active') {
-      await wrapper.processEvent({
-        subscriptionId: subscription.id,
-        event: { type: 'CYCLE_BOUNDARY_REACHED', invoiceId: invoice.id },
-        idempotencyKey: `webhook:cycle:${requestId}`,
-      }).catch(err => logger.warn('Failed to transition to charging', err as Error));
-    }
-
-    // Step 2: Fire CHARGE_FAILED to trigger cascade
-    const failResult = await wrapper.processEvent({
-      subscriptionId: subscription.id,
-      event: {
-        type: 'CHARGE_FAILED',
-        reason: message,
-        retryable,
-      },
-      idempotencyKey: `webhook:payment_failed:${requestId}`,
-    }).catch(err => {
-      logger.error('Failed to process charge failure', err as Error);
-      return null;
-    });
-
-    if (failResult && !failResult.cached) {
-      logger.info('Charge failed via webhook, cascade initiated', {
-        subscriptionId: subscription.id,
-        reason: message,
-        retryable,
-        newState: failResult.state,
-      });
-
-      if (failResult.state === 'va_fallback') {
-        await createCascadeCoordinator(subscription.merchant_id).initiateVAFallback(
-          subscription.id,
-          invoice.id,
-          Number(invoice.amount),
-          subscription.merchant_id,
-        );
-      }
-    }
-    await recordProcessed(requestId, subscription);
-    return;
   }
 
   // Advance state machine: charge succeeded. The confirmation can arrive after the
   // cascade has moved on, so it settles any state that is still owed money, but only
   // if it pays the current invoice: an older payment must not clear this cycle.
   let newState: string = subscription.state;
-  if (subscription.state === 'charging' || (invoice && invoice.id === subscription.current_invoice_id)) {
+  // Without an invoice there is only the state to go by.
+  if (invoice ? invoice.id === subscription.current_invoice_id : subscription.state === 'charging') {
     const result = await wrapper.processEvent({
       subscriptionId: subscription.id,
       event: {
@@ -260,7 +269,6 @@ async function handlePaymentSuccess(
       .update(InvoicesTable)
       .set({
         status: 'paid',
-        amount_paid: String(amount),
         paid_at: new Date(),
       })
       .where(eq(InvoicesTable.id, invoice.id));
@@ -310,81 +318,89 @@ async function handleVAFunded(
     return;
   }
 
-  const invoice = invoices[0];
-    if (!invoice) return;
+  const found = invoices[0]!;
 
   const [subscription] = await db
     .select()
     .from(SubscriptionsTable)
-    .where(eq(SubscriptionsTable.id, invoice.subscription_id))
+    .where(eq(SubscriptionsTable.id, found.subscription_id))
     .limit(1);
 
   if (!subscription) return;
 
+  // The other two are older test formats, already in kobo.
+  const amountReceived = receivedKobo(transaction) ?? Number(eventData.amountReceived ?? eventData.amount ?? NaN);
+  if (!(amountReceived > 0)) {
+    logger.warn('Transfer event does not say how much arrived; left for manual reconciliation', {
+      invoiceId: found.id,
+      requestId,
+    });
+    await recordProcessed(requestId, subscription);
+    return;
+  }
+  const { invoice, isNew } = await recordReceipt(found, subscription, { requestId, amount: amountReceived });
+
   // A second transfer for a cycle that is already paid must not re-run recovery
   // or announce a second payment. (Refunding the overpayment is a manual step.)
   if (invoice.status === 'paid') {
-    logger.warn('virtual_account.funded for an already-paid invoice', {
-      invoiceId: invoice.id,
-      requestId,
-    });
-    // Not recorded: this may be a second copy of the event that is settling the
-    // invoice right now, and that copy still has to record it and tell the merchant.
+    logger.warn('Transfer for an already-paid invoice; left for manual refund', { invoiceId: invoice.id, requestId });
+    // A copy of a transfer we already counted isn't marked as handled: the event may
+    // still be settling the invoice, and that copy has to tell the merchant.
+    if (isNew) await recordProcessed(requestId, subscription);
     return;
   }
 
-  const repo = new DrizzleSubscriptionRepository(db, subscription.merchant_id);
-  const wrapper = new SubscriptionWrapper({ repo });
-
-  const amountReceived = receivedKobo(transaction) ?? Number(eventData.amountReceived ?? eventData.amount ?? invoice.amount);
-  const amountExpected = Number(eventData.amountExpected ?? invoice.amount);
-
-  // Handle under/over payment
-  if (amountReceived < amountExpected) {
-    logger.warn('VA short-payment detected', {
-      accountRef,
-      amountReceived,
-      amountExpected,
-    });
+  if (amountDue(invoice) > 0) {
+    await reportShortPayment(requestId, subscription, invoice, amountReceived);
+    return;
   }
 
-  // Advance state machine: VA credited
-  const result = await wrapper.processEvent({
-    subscriptionId: subscription.id,
-    event: {
-      type: 'VA_CREDITED',
-      amount: amountReceived,
-    },
-    idempotencyKey: `webhook:va_funded:${requestId}`,
-  });
+  // Advance state machine: VA credited. A transfer for an older invoice must not
+  // clear this cycle.
+  const isCurrent = invoice.id === subscription.current_invoice_id;
+  let state: string = subscription.state;
+  if (isCurrent) {
+    const wrapper = new SubscriptionWrapper({ repo: new DrizzleSubscriptionRepository(db, subscription.merchant_id) });
+    ({ state } = await wrapper.processEvent({
+      subscriptionId: subscription.id,
+      event: { type: 'VA_CREDITED', amount: Number(invoice.amount_paid) },
+      idempotencyKey: `webhook:va_funded:${requestId}`,
+    }));
+  }
 
   // Only a credit that recovers the subscription settles the invoice. A credit
   // that arrives in any other state (for example before a transfer account was
   // opened) is left for a person to reconcile, rather than marking the cycle paid
   // while the subscription is still being chased.
-  if (result.state !== 'active') {
+  if (!isCurrent || state !== 'active') {
     logger.warn('VA credit did not recover the subscription; left for manual reconciliation', {
       subscriptionId: subscription.id,
       invoiceId: invoice.id,
-      state: result.state,
+      state,
       amountReceived,
     });
     await recordProcessed(requestId, subscription);
     return;
   }
 
-  const recoveryFee = Math.round(amountReceived * 0.05); // 5% of recovered amount
+  const recoveryFee = Math.round(invoicedAmount(invoice) * 0.05); // 5% of the bill, not of any overpayment
   const currentMetadata = (invoice.metadata ?? {}) as Record<string, unknown>;
 
-  await db
+  // Whichever transfer settles the invoice tells the merchant, once. Not recorded as
+  // handled here: the one that settled it may be another copy of this same event.
+  const settled = await db
     .update(InvoicesTable)
     .set({
       status: 'paid',
-      amount_paid: String(amountReceived),
       paid_at: new Date(),
       metadata: { ...currentMetadata, recovery_fee: recoveryFee },
     })
-    .where(eq(InvoicesTable.id, invoice.id));
+    .where(and(eq(InvoicesTable.id, invoice.id), ne(InvoicesTable.status, 'paid')))
+    .returning({ id: InvoicesTable.id });
+  if (settled.length === 0) {
+    logger.warn('Invoice was settled by another transfer at the same moment', { invoiceId: invoice.id, requestId });
+    return;
+  }
 
   const firstCopy = await recordProcessed(requestId, subscription);
 
@@ -395,9 +411,10 @@ async function handleVAFunded(
     event: 'va.credited',
     data: {
       subscription_id: subscription.id,
-      invoice_id: invoice?.id ?? subscription?.id ?? '',
+      invoice_id: invoice.id,
       amount_received: amountReceived,
-      amount_expected: amountExpected,
+      amount_expected: invoicedAmount(invoice),
+      amount_paid: Number(invoice.amount_paid),
       recovery_fee: recoveryFee,
       cancelled_retry_date: cancelledRetryDate,
     },
@@ -406,7 +423,7 @@ async function handleVAFunded(
 
   logger.info('virtual_account.funded processed', {
     subscriptionId: subscription.id,
-    newState: result.state,
+    newState: state,
   });
 }
 

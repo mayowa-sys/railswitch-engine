@@ -11,8 +11,10 @@ import { PlansTable } from '../schema/plans.schema.js';
 import { CustomersTable } from '../schema/customers.schema.js';
 import { DrizzleSubscriptionRepository } from '../db/drizzle-repository.js';
 import { SubscriptionWrapper } from '../wrapper/subscription-wrapper.js';
-import { RailOrchestrator } from '../rails/orchestrator.js';
-import { dispatchWebhookEvent } from '../webhooks/webhook-dispatcher.js';
+import { getOrchestrator } from '../rails/billing-handler-dependencies.js';
+import { isAwaitingPayment } from '../rails/cascade-coordinator.js';
+import { emitWebhooks } from '../webhooks/emitter.js';
+import { amountDue } from '../invoices/receipts.js';
 import { GlobalLogger } from '../utils/logger.js';
 import type { DunningPolicy } from '../state-machines/subscription.js';
 
@@ -74,8 +76,8 @@ merchantActionsRouter.post('/:id/mark-recovered', async (req: Request, res: Resp
       return;
     }
 
-    const cascadeStates = ['retrying', 'va_fallback', 'whatsapp_fallback', 'past_due'];
-    if (!cascadeStates.includes(sub.state)) {
+    // `charging` too: the answer to a charge can be lost, and then only a person can settle it.
+    if (sub.state !== 'charging' && !isAwaitingPayment(sub.state)) {
       res.status(400).json({ error: { code: 'INVALID_STATE', message: 'Subscription is not in a cascade state' } });
       return;
     }
@@ -98,19 +100,21 @@ merchantActionsRouter.post('/:id/mark-recovered', async (req: Request, res: Resp
     });
 
     // Fire webhook
-    await dispatchWebhookEvent(merchantId, 'cascade.recovered', {
-      subscriptionId: sub.id,
-      reason: reason ?? 'Manual recovery',
+    await emitWebhooks({
+      event: 'cascade.recovered',
+      data: { subscriptionId: sub.id, reason: reason ?? 'Manual recovery' },
+      merchant_id: merchantId,
     });
 
     // Send recovery email
-    const orchestrator = new RailOrchestrator({ nomba: null as any });
+    const orchestrator = getOrchestrator();
     const [invoice] = await db.select().from(InvoicesTable).where(eq(InvoicesTable.id, sub.current_invoice_id ?? '')).limit(1);
     await orchestrator.sendPaymentRecoveredEmail({
       customerId: sub.customer_id,
       merchantId,
       invoiceId: sub.current_invoice_id ?? '',
-      amount: invoice ? Number(invoice.amount) : 0,
+      // Only claim what arrived. Nothing recorded means the merchant was paid outside RailSwitch.
+      amount: invoice ? Number(invoice.amount_paid) || Number(invoice.amount) : 0,
     }).catch(err => logger.error('Failed to send recovery email', err as Error));
 
     res.json({ success: true, message: 'Subscription marked as recovered' });
@@ -138,11 +142,9 @@ merchantActionsRouter.post('/:id/send-reminder', async (req: Request, res: Respo
     }
 
     const [invoice] = await db.select().from(InvoicesTable).where(eq(InvoicesTable.id, sub.current_invoice_id ?? '')).limit(1);
-    const [customer] = await db.select().from(CustomersTable).where(eq(CustomersTable.id, sub.customer_id)).limit(1);
-    const [plan] = await db.select().from(PlansTable).where(eq(PlansTable.id, sub.plan_id)).limit(1);
 
-    const orchestrator = new RailOrchestrator({ nomba: null as any });
-    const amount = invoice ? Number(invoice.amount) : 0;
+    const orchestrator = getOrchestrator();
+    const amount = invoice ? amountDue(invoice) : 0;
     const dayNumber = sub.retry_count;
 
     if (channel === 'email' || channel === 'both' || !channel) {
@@ -218,10 +220,10 @@ merchantActionsRouter.post('/:id/override-state', async (req: Request, res: Resp
       });
     }
 
-    await dispatchWebhookEvent(merchantId, `subscription.${state}` as any, {
-      subscriptionId: sub.id,
-      previousState: sub.state,
-      reason: reason ?? `Manual override`,
+    await emitWebhooks({
+      event: `subscription.${state}`,
+      data: { subscriptionId: sub.id, previousState: sub.state, reason: reason ?? 'Manual override' },
+      merchant_id: merchantId,
     });
 
     res.json({ success: true, message: `Subscription overridden to ${state}` });

@@ -209,5 +209,33 @@ describe('BillingHandler', () => {
       expect(second.status).toBe('already_processing');
       expect(chargeSpy).toHaveBeenCalledTimes(1);
     });
+
+    it.each(['bill', 'retry'] as const)("%s(): doesn't charge when another call is already charging", async (method) => {
+      const { repo, nomba, handler } = setupHandler();
+      repo.seed('sub_1', { state: 'charging', context: makeContext({ retryCount: 1 }), version: 1 });
+      const chargeSpy = vi.spyOn(nomba, 'chargeCard');
+
+      const result = await handler[method]({
+        subscriptionId: 'sub_1',
+        invoiceId: 'inv_42',
+        amount: 5000,
+        paymentMethodToken: 'tok_test',
+        idempotencyKey: 'another_key',
+      });
+
+      expect(result.status).toBe('already_processing');
+      expect(chargeSpy).not.toHaveBeenCalled();
+    });
+
+    it.each(['cancelled', 'paused'])("bill(): doesn't charge or report paid when the customer just %s", async (state) => {
+      const { repo, nomba, handler } = setupHandler();
+      repo.seed('sub_1', { state, context: makeContext(), version: 1 });
+      const chargeSpy = vi.spyOn(nomba, 'chargeCard');
+      const input = { subscriptionId: 'sub_1', invoiceId: 'inv_42', amount: 5000, paymentMethodToken: 'tok_test', idempotencyKey: 'k' };
+
+      expect((await handler.bill(input)).status).toBe('already_processing');
+      expect((await handler.bill(input)).status).toBe('already_processing');
+      expect(chargeSpy).not.toHaveBeenCalled();
+    });
   });
 });

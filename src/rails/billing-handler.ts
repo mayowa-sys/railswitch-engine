@@ -1,4 +1,4 @@
-import { SubscriptionWrapper, type ProcessEventResult } from '../wrapper/subscription-wrapper.js';
+import { SubscriptionWrapper } from '../wrapper/subscription-wrapper.js';
 import { RailOrchestrator } from './orchestrator.js';
 import type { SubscriptionContext } from '../state-machines/subscription.js';
 
@@ -17,7 +17,12 @@ export interface BillingResult {
   state: string;
   context: SubscriptionContext;
   reason?: string;
+  /** The decline changed nothing: Nomba's webhook reported it first, or the customer cancelled. */
+  alreadyHandled?: boolean;
 }
+
+/** The key sent with a charge. Nomba's reference for the charge is made from it. */
+export const chargeKey = (attemptKey: string): string => `${attemptKey}:charge`;
 
 export class BillingHandler {
   constructor(
@@ -34,19 +39,13 @@ export class BillingHandler {
       idempotencyKey: `${idempotencyKey}:cycle`,
     });
 
-    if (cycleResult.cached) {
-      return this.handleCachedCycle(cycleResult);
+    // Only the call that started this charge may reach the card. Otherwise another
+    // one is already charging, or the customer has just paused or cancelled.
+    if (!cycleResult.transitioned) {
+      return { status: 'already_processing', state: cycleResult.state, context: cycleResult.context };
     }
 
     return this.attemptCharge(subscriptionId, invoiceId, paymentMethodToken, amount, cycleResult.context, idempotencyKey);
-  }
-
-  private handleCachedCycle(result: ProcessEventResult): BillingResult {
-    const state = result.state;
-    if (state === 'active' || state === 'trialing' || state === 'paused') {
-      return { status: 'paid', state, context: result.context };
-    }
-    return { status: 'already_processing', state, context: result.context };
   }
 
   async retry(input: BillingInput): Promise<BillingResult> {
@@ -58,15 +57,11 @@ export class BillingHandler {
       idempotencyKey: `${idempotencyKey}:retry`,
     });
 
-    if (retryResult.cached) {
-      return this.handleCachedCycle(retryResult);
+    if (!retryResult.transitioned) {
+      return { status: 'already_processing', state: retryResult.state, context: retryResult.context };
     }
 
-    if (retryResult.state === 'charging') {
-      return this.attemptCharge(subscriptionId, invoiceId, paymentMethodToken, amount, retryResult.context, idempotencyKey);
-    }
-
-    return { status: 'already_processing', state: retryResult.state, context: retryResult.context };
+    return this.attemptCharge(subscriptionId, invoiceId, paymentMethodToken, amount, retryResult.context, idempotencyKey);
   }
 
   private async attemptCharge(
@@ -85,7 +80,7 @@ export class BillingHandler {
           paymentMethodToken,
           amount,
           invoiceId,
-          idempotencyKey: `${idempotencyKey}:charge`,
+          idempotencyKey: chargeKey(idempotencyKey),
         })
       : { status: 'succeeded' as const, chargeId: `credit:${idempotencyKey}` };
 
@@ -98,15 +93,28 @@ export class BillingHandler {
       return { status: 'paid', state: result.state, context: result.context };
     }
 
+    return this.recordDecline({
+      subscriptionId,
+      idempotencyKey,
+      reason: chargeResult.reason,
+      retryable: chargeResult.retryable,
+    });
+  }
+
+  /** A declined charge can be reported by the charge itself and by Nomba's webhook. The first one counts. */
+  async recordDecline(input: {
+    subscriptionId: string;
+    /** The key of the attempt that was declined. */
+    idempotencyKey: string;
+    reason: string;
+    retryable: boolean;
+  }): Promise<BillingResult> {
+    const { subscriptionId, idempotencyKey, reason, retryable } = input;
     const result = await this.wrapper.processEvent({
       subscriptionId,
-      event: {
-        type: 'CHARGE_FAILED',
-        reason: chargeResult.reason,
-        retryable: chargeResult.retryable,
-      },
+      event: { type: 'CHARGE_FAILED', reason, retryable },
       idempotencyKey: `${idempotencyKey}:failed`,
     });
-    return { status: 'failed', state: result.state, context: result.context, reason: chargeResult.reason };
+    return { status: 'failed', state: result.state, context: result.context, reason, alreadyHandled: !result.transitioned };
   }
 }

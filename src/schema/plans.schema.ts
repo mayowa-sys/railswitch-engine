@@ -23,4 +23,3 @@ export const PlansTable = pgTable("plans", {
 ]);
 
 export type Plan = typeof PlansTable.$inferSelect;
-export type NewPlan = typeof PlansTable.$inferInsert;

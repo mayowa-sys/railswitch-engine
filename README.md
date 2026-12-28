@@ -5,11 +5,21 @@
 
 A multi-tenant subscription billing and **payment-recovery** engine for Nigerian payment rails.
 
-In Nigeria a failed card charge is the normal case, not the edge case. When a renewal fails, RailSwitch doesn't just retry the card — it moves the customer down a cascade of rails (payday-aware retries → one-time virtual account → USSD → WhatsApp) until the money arrives, while guaranteeing the customer is **never charged twice** for the same cycle.
+In Nigeria a failed card charge is the normal case, not the edge case. When a renewal fails, RailSwitch doesn't just retry the card — it moves the customer down a cascade of rails (payday-aware retries → one-time virtual account → WhatsApp) until the money arrives. It is built so that a customer is **never charged twice** for the same cycle.
 
 TypeScript · Node.js 20 · Express · XState v5 · PostgreSQL 16 (row-level security) · Redis + BullMQ · Drizzle ORM · Vitest · Docker
 
 ---
+
+## Status
+
+| Part | State |
+|---|---|
+| Billing, state machine, tenant isolation, recovery API | Working, and tested in CI |
+| Nomba (cards and virtual accounts) | The client is written and unit-tested, but has not yet run against Nomba's API in its current form. Local runs use the mock client |
+| USSD | A state in the machine only. Nomba's client doesn't support it, so the engine skips to WhatsApp |
+| WhatsApp | Sent through Meta's Cloud API when it is configured |
+| Hosting | No public deployment |
 
 ## What makes it interesting
 
@@ -18,8 +28,8 @@ TypeScript · Node.js 20 · Express · XState v5 · PostgreSQL 16 (row-level sec
 | **Exactly-once charging** under duplicate, late or concurrent webhooks | Each subscription is a 12-state [XState machine](src/state-machines/subscription.ts) with guarded transitions. State changes go through a [transactional wrapper](src/wrapper/subscription-wrapper.ts) that takes a row lock (`SELECT … FOR UPDATE`), checks an optimistic `version`, and records processed event IDs — so a replayed or racing webhook can't move the machine twice. |
 | **Tenant isolation** that doesn't depend on every query remembering `WHERE merchant_id = …` | Postgres row-level security, actually enforced: each API request pins one connection that switches to an unprivileged role and sets the tenant ([src/db/client.ts](src/db/client.ts)). [Tests](tests/tenants/rls-enforcement.test.ts) prove cross-tenant reads, writes, updates, deletes and concurrent scopes are blocked by the database itself. |
 | **Recovering revenue**, not just reporting failure | A [cascade coordinator](src/rails/cascade-coordinator.ts) escalates across rails; a [pure retry-timing function](src/rails/retry-timing.ts) applies exponential backoff with jitter, snaps to Nigerian payday windows (25th–30th) and the 10:00–14:00 WAT liquidity window. |
-| **LLM-written customer messages** that can't embarrass a merchant | Gemini personalises dunning copy behind deterministic [guardrails](src/ai/dunning-checks.ts) (exact amount, exact account number, no threats, first name only, no card-like numbers). Anything that fails falls back to the merchant's template. An [eval harness](evals/dunning/README.md) scores the live model on a golden set, including a prompt-injection case. |
-| **Merchant integrations** | HMAC-signed outbound webhooks with delivery logs and replay ([dispatcher](src/webhooks/webhook-dispatcher.ts)); HMAC-verified inbound provider webhooks. |
+| **LLM-written customer messages** that can't embarrass a merchant | Gemini personalises dunning copy behind deterministic [guardrails](src/ai/dunning-checks.ts) (exact amount, exact account number, no threats, first name only, no card-like numbers). Anything that fails falls back to the merchant's template. An [eval script](evals/dunning/README.md) scores the live model on a golden set, including a prompt-injection case, when a Gemini key is set. |
+| **Merchant integrations** | Outbound webhooks signed with each endpoint's own secret, with retries, a delivery log and replay ([emitter](src/webhooks/emitter.ts)); HMAC-verified inbound provider webhooks. |
 
 ## Architecture
 
@@ -36,7 +46,7 @@ Nomba webhooks ──► /webhooks/nomba (HMAC) ──────────�
                                                                      │ side effects
                          BullMQ billing worker ◄──── Redis ◄─────────┤
                                  │                                   ▼
-                                 └──► Rail orchestrator ──► card · virtual account · USSD · WhatsApp/email
+                                 └──► Rail orchestrator ──► card · virtual account · WhatsApp/email
                                                                      │
                                                           Outbound webhooks (HMAC) ──► merchant
 ```
@@ -64,7 +74,7 @@ All `/v1` endpoints except register/login require `Authorization: Bearer sk_…`
 | Catalogue | `/v1/plans`, `/v1/customers`, `/v1/payment-methods` |
 | Billing | `/v1/subscriptions` (create, pause, resume, cancel, plan-change preview), `/v1/invoices` (+ PDF) |
 | Recovery ops | `/v1/actions/:id/{retry, fallback, send-reminder, mark-recovered, refund}` |
-| Webhooks | `/v1/webhooks/endpoints`, `/v1/webhooks/deliveries` (+ replay), `/v1/webhooks/events` |
+| Webhooks | `/v1/webhooks/endpoints`, `/v1/webhooks/deliveries` (+ replay), `/v1/webhooks/events`. The `RailSwitch-Signature` header is the hex HMAC-SHA256 of the raw body, keyed with the endpoint's secret. Two events need a person: `payment.short` (less money arrived than was billed) and `charge.unconfirmed` (a card charge got no answer; check it with Nomba) |
 | AI | `/v1/ai/dunning-preview`, `/v1/ai/retry-recommendation`, `/v1/ai/churn` |
 | Customer portal | `POST /v1/portal/customers/:id/portal-link`; signed-token `/v1/portal/subscription/*` |
 | Provider ingress | `POST /webhooks/nomba` |
@@ -85,12 +95,12 @@ Without Nomba credentials the engine runs against a deterministic [mock client](
 ## Testing
 
 ```bash
-npm test                      # 299 tests: unit + Postgres-backed integration
+npm test                      # unit + Postgres-backed integration
 npm run test:ai               # AI guardrails + offline eval over the golden set
 npm run eval:dunning          # live Gemini eval (needs GEMINI_API_KEY)
 ```
 
-CI runs type-checking, lint, migrations against a real Postgres, the full test suite, the production build and a Docker image build on every push and pull request; any failure blocks the merge.
+CI runs type-checking, lint, migrations against a real Postgres, the full test suite, the production build and a Docker image build on every pull request and every push to `main`. It skips the live Gemini eval, because no Gemini key is set there.
 
 Highlights of the suite:
 
@@ -109,7 +119,7 @@ src/
   rails/            Orchestrator, cascade coordinator, retry timing, Nomba clients, notification rails
   workers/ queues/  BullMQ billing worker
   proration/        Plan change, pause, resume
-  webhooks/         Outbound webhook signing and dispatch
+  webhooks/         Outbound webhooks: signing, delivery, retries
   ai/               Gemini client, dunning generator + guardrails, retry model, churn scoring
   db/ middleware/   Tenant-scoped connections, API-key auth, RLS context
   routes/           /v1 HTTP API
@@ -126,6 +136,6 @@ evals/dunning/      Golden set, thresholds and results for the AI eval
 
 ## Credits
 
-RailSwitch began as a team project for the Nomba Hackathon 2026. This repository is the standalone engine, with history preserved. It was led by [Abdurrahman Balogun](https://github.com/mayowa-sys), who owns the payment-recovery core: the state machine, cascade, retry timing and AI recovery features. Since then it has been hardened for multi-tenant production use: enforced RLS, API-key auth, guardrailed AI and strict CI. Thanks to the teammates who built the original dashboard, portal and gateway.
+RailSwitch began as a team project for the Nomba Hackathon 2026. This repository is the standalone engine, with history preserved. It was led by [Abdurrahman Balogun](https://github.com/mayowa-sys), who owns the payment-recovery core: the state machine, cascade, retry timing and AI recovery features. Since then it has gained enforced RLS, API-key auth, AI guardrails and stricter CI. Thanks to the teammates who built the original dashboard, portal and gateway.
 
 MIT licensed.

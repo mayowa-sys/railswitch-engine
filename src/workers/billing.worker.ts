@@ -4,7 +4,7 @@ import { BillingsQueue } from "../queues/billings.queue.js";
 import { GlobalLogger } from "../utils/logger.js";
 import { db } from "../db/client.js";
 import { SubscriptionsTable } from "../schema/subscriptions.schema.js";
-import { lte, gte, or, sql, eq, and, gt } from "drizzle-orm";
+import { lte, gte, or, sql, eq, and, gt, desc } from "drizzle-orm";
 import { Plan, PlansTable } from "../schema/plans.schema.js";
 import { PaymentMethodsTable } from "../schema/payment_methods.schema.js";
 import { InvoicesTable } from "../schema/invoices.schema.js";
@@ -12,9 +12,11 @@ import { getNextBillingDate } from "../utils/interval_util.js";
 import { createBillingHandler, createCascadeCoordinator } from "../rails/billing-handler-dependencies.js";
 import { nextRetryAt } from "../rails/retry-timing.js";
 import { retryJobId } from "../rails/cascade-coordinator.js";
+import { amountDue, isUnderReview, markPaidByCard } from "../invoices/receipts.js";
 import { emitWebhooks } from "../webhooks/emitter.js";
 import type { DunningPolicy } from "../state-machines/subscription.js";
 import { CreditsTable } from "../schema/credits.schema.js";
+import { AuditLog } from "../schema/audit_log.schema.js";
 import { ProcessedEventsTable } from "../schema/processed_events.schema.js";
 import * as ProrationHelper from "../proration/proration-helper.js";
 import { renewalKey } from "../subscriptions/renewal-key.js";
@@ -39,6 +41,7 @@ interface CascadeRetryData {
   invoiceId: string;
   amount: number;
   merchantId: string;
+  retryCount?: number;
 }
 
 interface VAExpiryData {
@@ -50,9 +53,13 @@ interface VAExpiryData {
 interface GraceExpiryData {
   subscriptionId: string;
   merchantId: string;
+  invoiceId?: string;
 }
 
 type BillingJobData = ChargeSubscriptionData | TrialConversionData | CascadeRetryData | VAExpiryData | GraceExpiryData;
+
+/** Nomba resends a webhook for about 42 minutes. After an hour, no answer is coming. */
+const UNCONFIRMED_AFTER_MS = 60 * 60 * 1000;
 
 export class BillingHelper {
   async getPendingSubscriptions() {
@@ -111,17 +118,6 @@ export class BillingHelper {
     return this.getDefaultPaymentMethod(sub.customer_id);
   }
 
-  static async markInvoiceAsPaid(invoiceId: string, amount: string) {
-    await db
-      .update(InvoicesTable)
-      .set({
-        status: "paid",
-        amount_paid: amount,
-        paid_at: new Date(),
-      })
-      .where(eq(InvoicesTable.id, invoiceId));
-  }
-
   static async updateSubscriptionNextBillingDate(
     subscriptionId: string,
     nextBillingDate: Date,
@@ -137,14 +133,6 @@ export class BillingHelper {
       .where(eq(SubscriptionsTable.id, subscriptionId));
   }
 
-  async updateSubscriptionState(subscriptionId: string, state: string) {
-    await db
-      .update(SubscriptionsTable)
-      .set({
-        state: state as (typeof SubscriptionsTable.$inferSelect)["state"],
-      })
-      .where(eq(SubscriptionsTable.id, subscriptionId));
-  }
 }
 
 function buildChargeData(
@@ -220,6 +208,65 @@ export class BillingService {
         );
       }
     });
+  }
+
+  /**
+   * A charge whose answer was lost (the worker stopped, or Nomba timed out) leaves
+   * the subscription in `charging`. The customer may have paid, so it is never
+   * charged again automatically: the merchant is told, once, to check with Nomba.
+   */
+  async reportUnconfirmedCharges() {
+    const charging = await db
+      .selectDistinctOn([SubscriptionsTable.id], {
+        id: SubscriptionsTable.id,
+        merchantId: SubscriptionsTable.merchant_id,
+        invoice: InvoicesTable,
+        attemptId: AuditLog.id,
+        since: AuditLog.timestamp,
+      })
+      .from(SubscriptionsTable)
+      .innerJoin(InvoicesTable, eq(InvoicesTable.id, SubscriptionsTable.current_invoice_id))
+      .innerJoin(
+        AuditLog,
+        and(
+          eq(AuditLog.merchant_id, SubscriptionsTable.merchant_id),
+          eq(AuditLog.subscription_id, SubscriptionsTable.id),
+          eq(AuditLog.to_state, "charging"),
+        ),
+      )
+      .where(eq(SubscriptionsTable.state, "charging"))
+      .orderBy(SubscriptionsTable.id, desc(AuditLog.timestamp));
+
+    for (const { id, merchantId, invoice, attemptId, since } of charging) {
+      if (!since || Date.now() - since.getTime() < UNCONFIRMED_AFTER_MS) continue;
+      const firstReport = await db
+        .insert(ProcessedEventsTable)
+        .values({
+          merchant_id: merchantId,
+          subscription_id: id,
+          idempotency_key: `charge:unconfirmed:${attemptId}`,
+          cached_state: "charging",
+          cached_context: { eventType: "unconfirmed_charge", invoiceId: invoice.id },
+        })
+        .onConflictDoNothing()
+        .returning({ id: ProcessedEventsTable.id });
+      if (firstReport.length === 0) continue;
+
+      this.logger.warn("Charge never got an answer; left for a person to check with Nomba", {
+        subscriptionId: id,
+        invoiceId: invoice.id,
+      });
+      await emitWebhooks({
+        event: "charge.unconfirmed",
+        data: {
+          subscription_id: id,
+          invoice_id: invoice.id,
+          amount_due: amountDue(invoice),
+          charging_since: since.toISOString(),
+        },
+        merchant_id: merchantId,
+      });
+    }
   }
 
   async processCharge(
@@ -308,7 +355,7 @@ export class BillingService {
       // Another job got to this renewal first. No charge was attempted here, so
       // it isn't a failure: drop this job's invoice and tell nobody.
       await db.update(InvoicesTable).set({ status: "void" }).where(eq(InvoicesTable.id, invoice.id));
-    } else {
+    } else if (!result.alreadyHandled) {
       await this.handleFailedPayment(data.subscriptionId, invoice.id, data.merchantId);
     }
   }
@@ -405,7 +452,7 @@ export class BillingService {
     invoice: typeof InvoicesTable.$inferSelect,
     plan: Plan,
   ) {
-    await BillingHelper.markInvoiceAsPaid(invoice.id, invoice.amount);
+    await markPaidByCard(invoice.id, invoice.amount);
 
     const nextBillingDate = getNextBillingDate(
       new Date(),
@@ -425,6 +472,16 @@ export class BillingService {
       .where(eq(SubscriptionsTable.id, subId));
 
     if (!subscription) return;
+
+    // Part of the money arrived while the card was being charged: a person decides.
+    const [failedInvoice] = await db.select().from(InvoicesTable).where(eq(InvoicesTable.id, invoiceId)).limit(1);
+    if (isUnderReview(failedInvoice)) {
+      this.logger.warn('Charge declined, but part of the money has arrived; left for a person to review', {
+        subscriptionId: subId,
+        invoiceId,
+      });
+      return;
+    }
 
     const shouldRetry =
       subscription.retry_count < subscription.policy.maxRetries;
@@ -446,19 +503,18 @@ export class BillingService {
 
     // Tell the merchant's endpoints now, not only after the first retry fails
     // an hour later, so a customer-facing service (messages, a voice agent) can
-    // act while the failure is fresh. Signed per endpoint, as in the cascade.
-    const [failedInvoice] = await db.select().from(InvoicesTable).where(eq(InvoicesTable.id, invoiceId)).limit(1);
+    // act while the failure is fresh.
     await emitWebhooks({
       event: 'payment.failed',
       data: {
         subscription_id: subId,
         invoice_id: invoiceId,
         state: subscription.state,
-        amount_due: failedInvoice ? Number(failedInvoice.amount) : 0,
+        amount_due: failedInvoice ? amountDue(failedInvoice) : 0,
         failure_reason: subscription.last_failure_reason,
       },
       merchant_id: merchantId,
-    }).catch(() => undefined);
+    });
 
     // Schedule cascade coordinator to handle the failure
     if (BillingsQueue) {
@@ -472,6 +528,7 @@ export class BillingService {
           invoiceId,
           amount,
           merchantId: sub?.merchant_id ?? subscription.merchant_id,
+          retryCount: subscription.retry_count,
         },
         {
           delay: shouldRetry ? nextAttempt.getTime() - Date.now() : 5000,
@@ -494,6 +551,7 @@ export const BillingWorker = process.env.REDIS_URL
         case "poll_subscriptions":
           await billingService.pollForPendingSubscriptions();
           await billingService.pollForEndingTrials();
+          await billingService.reportUnconfirmedCharges();
           break;
         case "charge": {
           if (!isChargeData(job.data)) {
@@ -517,7 +575,7 @@ export const BillingWorker = process.env.REDIS_URL
             invoiceId: data.invoiceId,
             amount: data.amount,
             paymentMethodToken: paymentMethod.nomba_token,
-            idempotencyKey: `billing:${data.subscriptionId}:retry:${Date.now()}`,
+            retryCount: data.retryCount,
           });
           break;
         }
@@ -530,7 +588,7 @@ export const BillingWorker = process.env.REDIS_URL
         case "grace_expiry_check": {
           const data = job.data as GraceExpiryData;
           const coordinator = createCascadeCoordinator(data.merchantId);
-          await coordinator.handleGraceExpiry(data.subscriptionId, data.merchantId);
+          await coordinator.handleGraceExpiry(data.subscriptionId, data.merchantId, data.invoiceId);
           break;
         }
         case "trial_conversion": {

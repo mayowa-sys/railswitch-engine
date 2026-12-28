@@ -6,7 +6,8 @@
 // Each cascade step is driven via BullMQ delayed jobs for proper timing.
 //
 
-import { BillingHandler, type BillingResult } from './billing-handler.js';
+import { BillingHandler, chargeKey, type BillingResult } from './billing-handler.js';
+import { cardReference } from './nomba-format.js';
 import { RailOrchestrator } from './orchestrator.js';
 import { SubscriptionWrapper } from '../wrapper/subscription-wrapper.js';
 import { BillingsQueue } from '../queues/billings.queue.js';
@@ -16,10 +17,13 @@ import type { DunningPolicy, SubscriptionContext } from '../state-machines/subsc
 import { db } from '../db/client.js';
 import { SubscriptionsTable } from '../schema/subscriptions.schema.js';
 import { InvoicesTable } from '../schema/invoices.schema.js';
+import { ProcessedEventsTable } from '../schema/processed_events.schema.js';
 import { DrizzleSubscriptionRepository } from '../db/drizzle-repository.js';
-import { eq } from 'drizzle-orm';
-import { dispatchWebhookEvent } from '../webhooks/webhook-dispatcher.js';
+import { and, eq } from 'drizzle-orm';
 import { emitWebhooks } from '../webhooks/emitter.js';
+import { amountDue, isUnderReview, markPaidByCard } from '../invoices/receipts.js';
+import { retryKey } from '../subscriptions/renewal-key.js';
+import { readPromise } from '../recovery/promise-to-pay.js';
 
 /** States in which the customer still owes money for the current cycle. */
 const AWAITING_PAYMENT_STATES = new Set([
@@ -57,32 +61,6 @@ export class CascadeCoordinator {
   }
 
   /**
-   * Main entry point for a billing cycle. Attempts the card charge and
-   * handles the cascade progression if it fails.
-   */
-  async processBillingCycle(input: {
-    subscriptionId: string;
-    invoiceId: string;
-    amount: number;
-    paymentMethodToken: string;
-    idempotencyKey: string;
-  }): Promise<BillingResult> {
-    const result = await this.billingHandler.bill({
-      subscriptionId: input.subscriptionId,
-      invoiceId: input.invoiceId,
-      amount: input.amount,
-      paymentMethodToken: input.paymentMethodToken,
-      idempotencyKey: input.idempotencyKey,
-    });
-
-    if (result.status === 'failed' || result.status === 'already_processing') {
-      await this.handleFailedCharge(input.subscriptionId, input.invoiceId, input.amount, result.context);
-    }
-
-    return result;
-  }
-
-  /**
    * Handles a retry attempt. Same charge flow but triggered by RETRY_DUE.
    */
   async processRetry(input: {
@@ -90,21 +68,55 @@ export class CascadeCoordinator {
     invoiceId: string;
     amount: number;
     paymentMethodToken: string;
-    idempotencyKey: string;
-  }): Promise<BillingResult> {
+    /** Which attempt this is. Left out, it is whichever attempt is next. */
+    retryCount?: number;
+  }): Promise<Pick<BillingResult, 'status' | 'state'>> {
+    const [due] = await db
+      .select({ subscription: SubscriptionsTable, invoice: InvoicesTable })
+      .from(SubscriptionsTable)
+      .innerJoin(InvoicesTable, eq(InvoicesTable.id, SubscriptionsTable.current_invoice_id))
+      .where(eq(SubscriptionsTable.id, input.subscriptionId))
+      .limit(1);
+    // Never charge for a cycle that is over, or one the customer has already paid towards.
+    if (!due || due.invoice.id !== input.invoiceId || due.invoice.status === 'paid' || isUnderReview(due.invoice)) {
+      this.logger.warn('Retry skipped; the invoice is not waiting for a card payment', {
+        subscriptionId: input.subscriptionId,
+        invoiceId: input.invoiceId,
+        state: due?.subscription.state,
+      });
+      return { status: 'already_processing', state: due?.subscription.state ?? 'not_found' };
+    }
+    const { subscription } = due;
+    const attempt = input.retryCount ?? subscription.retry_count;
+
+    // This attempt was already declined, and BullMQ is running its job again because
+    // the worker stopped. Make sure the next one was queued. The job id allows only
+    // one, and a payday promise replaces it.
+    if (subscription.state === 'retrying' && attempt < subscription.retry_count) {
+      if (!readPromise(subscription.metadata)) {
+        await this.scheduleRetry(
+          subscription.id, input.invoiceId, input.amount, subscription.retry_count,
+          subscription.policy as DunningPolicy, subscription.merchant_id,
+        );
+      }
+      return { status: 'already_processing', state: subscription.state };
+    }
+
     const result = await this.billingHandler.retry({
       subscriptionId: input.subscriptionId,
       invoiceId: input.invoiceId,
       amount: input.amount,
       paymentMethodToken: input.paymentMethodToken,
-      idempotencyKey: input.idempotencyKey,
+      idempotencyKey: retryKey(input.subscriptionId, input.invoiceId, attempt),
     });
 
     // Only a real decline advances the cascade. A retry that fires after the
     // customer moved to another rail (for example a payday retry while they are
     // paying by transfer) is ignored by the state machine and must not open a
     // second account or send a failure email.
-    if (result.status === 'failed') {
+    if (result.status === 'paid') {
+      await markPaidByCard(input.invoiceId, input.amount);
+    } else if (result.status === 'failed' && !result.alreadyHandled) {
       await this.handleFailedCharge(input.subscriptionId, input.invoiceId, input.amount, result.context);
     } else if (result.status === 'already_processing') {
       this.logger.info('Retry skipped; subscription is not waiting for a card retry', {
@@ -114,6 +126,37 @@ export class CascadeCoordinator {
     }
 
     return result;
+  }
+
+  /**
+   * Nomba's webhook says a charge was declined. Usually the charge already told us;
+   * this matters when the answer was lost and the subscription is still charging.
+   */
+  async handleDeclineEvent(input: {
+    subscriptionId: string;
+    invoice: typeof InvoicesTable.$inferSelect;
+    /** Nomba's reference for the charge, as we sent it. */
+    reference: string;
+    reason: string;
+    retryable: boolean;
+  }): Promise<void> {
+    const { subscriptionId, invoice, reference, reason, retryable } = input;
+    // Only charges we started have an attempt key, so nothing else can match.
+    const started = await db
+      .select({ key: ProcessedEventsTable.idempotency_key })
+      .from(ProcessedEventsTable)
+      .where(and(eq(ProcessedEventsTable.subscription_id, subscriptionId), eq(ProcessedEventsTable.cached_state, 'charging')));
+    const attemptKey = started
+      .map(({ key }) => key.replace(/:(cycle|retry)$/, ''))
+      .find((key) => cardReference(invoice.id, chargeKey(key)) === reference);
+    if (!attemptKey) {
+      this.logger.warn('Decline reported for a charge we did not start', { subscriptionId, invoiceId: invoice.id });
+      return;
+    }
+
+    const result = await this.billingHandler.recordDecline({ subscriptionId, idempotencyKey: attemptKey, reason, retryable });
+    if (result.alreadyHandled) return;
+    await this.handleFailedCharge(subscriptionId, invoice.id, Number(invoice.amount), result.context);
   }
 
   /**
@@ -147,38 +190,56 @@ export class CascadeCoordinator {
       return;
     }
 
-    if (sub.state === 'retrying') {
-      await this.scheduleRetry(subscriptionId, invoiceId, amount, sub.retry_count, policy, sub.merchant_id);
-      await dispatchWebhookEvent(sub.merchant_id, 'cascade.retrying', { subscriptionId, invoiceId, retryCount: sub.retry_count });
-    } else if (sub.state === 'va_fallback') {
-      await this.initiateVAFallback(subscriptionId, invoiceId, amount, sub.merchant_id);
-      await dispatchWebhookEvent(sub.merchant_id, 'cascade.va_fallback', { subscriptionId, invoiceId });
-    } else if (sub.state === 'whatsapp_fallback') {
-      await this.initiateWhatsAppFallback(subscriptionId, invoiceId);
-      await dispatchWebhookEvent(sub.merchant_id, 'cascade.whatsapp_fallback', { subscriptionId, invoiceId });
+    const [invoice] = await db.select().from(InvoicesTable).where(eq(InvoicesTable.id, invoiceId)).limit(1);
+    if (isUnderReview(invoice)) {
+      this.logger.warn('Charge declined, but part of the money has arrived; left for a person to review', {
+        subscriptionId,
+        invoiceId,
+      });
+      return;
     }
 
-    // Send payment failed email
-    const [invoice] = await db.select().from(InvoicesTable).where(eq(InvoicesTable.id, invoiceId)).limit(1);
+    if (sub.state === 'retrying') {
+      await this.scheduleRetry(subscriptionId, invoiceId, amount, sub.retry_count, policy, sub.merchant_id);
+      await emitWebhooks({
+        event: 'cascade.retrying',
+        data: { subscriptionId, invoiceId, retryCount: sub.retry_count },
+        merchant_id: sub.merchant_id,
+      });
+    } else if (sub.state === 'va_fallback') {
+      const announced = await this.initiateVAFallback(subscriptionId, invoiceId, amount, sub.merchant_id);
+      if (!announced) {
+        await emitWebhooks({
+          event: 'cascade.va_fallback',
+          data: { subscriptionId, invoiceId },
+          merchant_id: sub.merchant_id,
+        });
+      }
+    } else if (sub.state === 'whatsapp_fallback') {
+      await this.initiateWhatsAppFallback(subscriptionId, invoiceId);
+      await emitWebhooks({
+        event: 'cascade.whatsapp_fallback',
+        data: { subscriptionId, invoiceId },
+        merchant_id: sub.merchant_id,
+      });
+    }
 
-    // Signed with each endpoint's own secret, so receivers (such as a customer
-    // messaging or voice service) can act on it safely.
     await emitWebhooks({
       event: 'payment.failed',
       data: {
         subscription_id: subscriptionId,
         invoice_id: invoiceId,
         state: sub.state,
-        amount_due: invoice ? Number(invoice.amount) : amount,
+        amount_due: invoice ? amountDue(invoice) : amount,
         failure_reason: sub.last_failure_reason,
       },
       merchant_id: sub.merchant_id,
-    }).catch((err) => this.logger.error('Failed to emit payment.failed', err as Error, { subscriptionId }));
+    });
     await this.orchestrator.sendPaymentFailedEmail({
       customerId: sub.customer_id,
       merchantId: sub.merchant_id,
       invoiceId,
-      amount: invoice ? Number(invoice.amount) : amount,
+      amount: invoice ? amountDue(invoice) : amount,
     }).catch(err => this.logger.error('Failed to send payment failed email', err as Error, { subscriptionId }));
   }
 
@@ -215,6 +276,7 @@ export class CascadeCoordinator {
         invoiceId,
         amount,
         merchantId,
+        retryCount,
       },
       { delay: delayMs, jobId: retryJobId(subscriptionId, invoiceId, retryCount) },
     );
@@ -229,6 +291,7 @@ export class CascadeCoordinator {
 
   /**
    * Transition to VA fallback: create a one-time Virtual Account.
+   * Returns true if an account was opened and the merchant told about it.
    */
   async initiateVAFallback(
     subscriptionId: string,
@@ -254,7 +317,7 @@ export class CascadeCoordinator {
         subscriptionId,
         state: sub?.state,
       });
-      return;
+      return false;
     }
 
     try {
@@ -293,39 +356,66 @@ export class CascadeCoordinator {
       this.logger.info('VA created and cascade advanced', {
         subscriptionId,
         vaId: va.vaId,
-        accountNumber: va.accountNumber,
       });
 
-      await dispatchWebhookEvent(sub.merchant_id, 'cascade.va_fallback', {
-        subscriptionId,
-        invoiceId,
-        vaAccountNumber: va.accountNumber,
-        bankName: 'Nomba',
-        expiresAt: va.expiresAt,
+      await emitWebhooks({
+        event: 'cascade.va_fallback',
+        data: { subscriptionId, invoiceId, vaAccountNumber: va.accountNumber, bankName: 'Nomba', expiresAt: va.expiresAt },
+        merchant_id: sub.merchant_id,
       });
+      return true;
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
       this.logger.error('VA creation failed', err as Error, { subscriptionId });
       console.error(`[CASCADE-COORDINATOR] VA creation failed for ${subscriptionId}: ${message}`, err);
+      return false;
     }
+  }
+
+  /**
+   * Should a recovery timer still act? Not if it was started for an earlier cycle,
+   * and not once part of the money has arrived: a person decides what happens then.
+   */
+  private async isStillChasing(subscriptionId: string, invoiceId?: string): Promise<boolean> {
+    const [row] = await db
+      .select({ invoice: InvoicesTable })
+      .from(SubscriptionsTable)
+      .innerJoin(InvoicesTable, eq(InvoicesTable.id, SubscriptionsTable.current_invoice_id))
+      .where(eq(SubscriptionsTable.id, subscriptionId))
+      .limit(1);
+    if (invoiceId && row?.invoice.id !== invoiceId) return false;
+    if (!isUnderReview(row?.invoice)) return true;
+    this.logger.warn('Invoice is part paid; recovery is paused for a person to review', { subscriptionId });
+    return false;
   }
 
   /**
    * Handle VA expiry: advance to WhatsApp fallback.
    */
   async handleVAExpiry(subscriptionId: string, invoiceId: string, merchantId: string) {
+    if (!(await this.isStillChasing(subscriptionId, invoiceId))) return;
     this.logger.info('VA expired, advancing to WhatsApp fallback', { subscriptionId });
 
     const repo = new DrizzleSubscriptionRepository(db, merchantId);
     const wrapper = new SubscriptionWrapper({ repo });
 
     try {
-      const result = await wrapper.processEvent({
+      let result = await wrapper.processEvent({
         subscriptionId,
         event: { type: 'VA_EXPIRED' },
         idempotencyKey: `cascade:va_expired:${invoiceId}`,
       });
+      // Nomba can't send a USSD push, so there is no USSD payment to wait for.
+      if (result.state === 'ussd_fallback') {
+        result = await wrapper.processEvent({
+          subscriptionId,
+          event: { type: 'USSD_TIMEOUT' },
+          idempotencyKey: `cascade:ussd_skipped:${invoiceId}`,
+        });
+      }
 
+      // Not only when this run changed the state: an earlier one may have stopped
+      // right after that. The next step knows whether it has already been done.
       if (result.state === 'whatsapp_fallback') {
         await this.initiateWhatsAppFallback(subscriptionId, invoiceId);
       }
@@ -347,7 +437,11 @@ export class CascadeCoordinator {
         .where(eq(SubscriptionsTable.id, subscriptionId))
         .limit(1);
 
-      if (!sub) return;
+      if (!sub || sub.state !== 'whatsapp_fallback') return;
+
+      // The timer is queued last, so if it exists this step has already finished.
+      const graceJobId = `grace-${subscriptionId}-${invoiceId}`;
+      if (await BillingsQueue?.getJob(graceJobId)) return;
 
       await this.orchestrator.sendWhatsAppRecovery({
         context: {
@@ -359,14 +453,14 @@ export class CascadeCoordinator {
           retryCount: sub.retry_count,
         },
         invoiceId,
-      });
+      }).catch((err) => this.logger.error('WhatsApp message failed', err as Error, { subscriptionId }));
 
       const graceHours = sub.policy?.graceHours ?? 72;
       if (BillingsQueue) {
         await BillingsQueue.add(
           'grace_expiry_check',
-          { subscriptionId, merchantId: sub.merchant_id },
-          { delay: graceHours * 60 * 60 * 1000 },
+          { subscriptionId, merchantId: sub.merchant_id, invoiceId },
+          { delay: graceHours * 60 * 60 * 1000, jobId: graceJobId },
         );
       }
 
@@ -381,23 +475,27 @@ export class CascadeCoordinator {
 
   /**
    * Handle grace expiry: advance to past_due.
+   * Timers started before they carried an invoice id leave it out.
    */
-  async handleGraceExpiry(subscriptionId: string, merchantId: string) {
+  async handleGraceExpiry(subscriptionId: string, merchantId: string, invoiceId?: string) {
+    if (!(await this.isStillChasing(subscriptionId, invoiceId))) return;
     this.logger.info('Grace period expired, advancing to past_due', { subscriptionId });
 
     const repo = new DrizzleSubscriptionRepository(db, merchantId);
     const wrapper = new SubscriptionWrapper({ repo });
 
     try {
-      await wrapper.processEvent({
+      const result = await wrapper.processEvent({
         subscriptionId,
         event: { type: 'GRACE_EXPIRED' },
-        idempotencyKey: `cascade:grace_expired:${subscriptionId}:${Date.now()}`,
+        idempotencyKey: `cascade:grace_expired:${invoiceId ?? `${subscriptionId}:${Date.now()}`}`,
       });
+      // The customer may have paid in the meantime. Then there is nothing to ask for.
+      if (!result.transitioned) return;
 
       this.logger.info('Subscription moved to past_due', { subscriptionId });
 
-      await dispatchWebhookEvent(merchantId, 'cascade.past_due', { subscriptionId });
+      await emitWebhooks({ event: 'cascade.past_due', data: { subscriptionId }, merchant_id: merchantId });
 
       // Send dunning reminder email
       const [sub] = await db.select().from(SubscriptionsTable).where(eq(SubscriptionsTable.id, subscriptionId)).limit(1);
@@ -407,81 +505,12 @@ export class CascadeCoordinator {
           customerId: sub.customer_id,
           merchantId,
           invoiceId: sub.current_invoice_id ?? '',
-          amount: invoice ? Number(invoice.amount) : 0,
+          amount: invoice ? amountDue(invoice) : 0,
           dayNumber: 3,
         }).catch(err => this.logger.error('Failed to send dunning email', err as Error, { subscriptionId }));
       }
     } catch (err) {
       this.logger.error('Grace expiry handling failed', err as Error, { subscriptionId });
-    }
-  }
-
-  /**
-   * Initial signup recovery: when a customer's first card fails at subscription
-   * creation, generate a VA immediately so they can still subscribe via bank transfer.
-   * No card retries — straight to VA.
-   */
-  async initiateSignupVAFallback(
-    subscriptionId: string,
-    invoiceId: string,
-    amount: number,
-    merchantId: string,
-  ) {
-    this.logger.info('Initiating signup VA fallback', { subscriptionId, invoiceId });
-
-    const repo = new DrizzleSubscriptionRepository(db, merchantId);
-    const wrapper = new SubscriptionWrapper({ repo });
-
-    const [sub] = await db
-      .select()
-      .from(SubscriptionsTable)
-      .where(eq(SubscriptionsTable.id, subscriptionId))
-      .limit(1);
-
-    if (!sub) {
-      this.logger.warn('Subscription not found for signup VA', { subscriptionId });
-      return;
-    }
-
-    try {
-      const va = await this.orchestrator.createVirtualAccount({
-        context: {
-          subscriptionId: sub.id,
-          merchantId: sub.merchant_id,
-          customerId: sub.customer_id,
-          planId: sub.plan_id,
-          policy: sub.policy as DunningPolicy,
-          retryCount: 0,
-        },
-        amount,
-        invoiceId,
-        expiresInDays: 7,
-      });
-
-      // Advance state machine: move from pending/charging to VA fallback then record VA
-      await wrapper.processEvent({
-        subscriptionId,
-        event: { type: 'CYCLE_BOUNDARY_REACHED', invoiceId },
-        idempotencyKey: `signup:cycle:${invoiceId}`,
-      });
-
-      await wrapper.processEvent({
-        subscriptionId,
-        event: {
-          type: 'VA_CREATED',
-          vaId: va.accountNumber,
-          expiresAt: va.expiresAt,
-        },
-        idempotencyKey: `signup:va_created:${invoiceId}`,
-      });
-
-      this.logger.info('Signup VA fallback complete', {
-        subscriptionId,
-        vaId: va.vaId,
-        accountNumber: va.accountNumber,
-      });
-    } catch (err) {
-      this.logger.error('Signup VA fallback failed', err as Error, { subscriptionId });
     }
   }
 }

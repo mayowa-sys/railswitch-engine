@@ -176,21 +176,9 @@ export class MockNombaClient implements NombaClient {
 
   // ---------- test helpers ----------
 
-  /** Returns whether a given merchantTxRef has been seen by chargeCard. */
-  hasSeenKey(key: string): boolean {
-    return this.seenCharges.has(key);
-  }
-
   /** Returns whether a token has been revoked. */
   isTokenRevoked(tokenId: string): boolean {
     return this.revokedTokens.has(tokenId);
-  }
-
-  /** Clears all internal state. For tests that want a fresh client. */
-  reset(): void {
-    this.seenCharges.clear();
-    this.revokedTokens.clear();
-    this.counter = 0;
   }
 
   // ---------- internals ----------

@@ -8,8 +8,8 @@
 // WhatsApp sends) are the responsibility of the wrapper that owns
 // the actor instance.
 //
-// WRAPPER RESPONSIBILITIES (separate file, not yet written)
-// ---------------------------------------------------------
+// WRAPPER RESPONSIBILITIES (src/wrapper/subscription-wrapper.ts)
+// --------------------------------------------------------------
 // - BEGIN TRANSACTION, SELECT subscription FOR UPDATE
 // - Check idempotency key against processed_events table
 // - createActor(subscriptionMachine, { input: subscription })
@@ -37,6 +37,7 @@
 // A card charge can also be confirmed late, after the cascade has moved on.
 // CHARGE_SUCCEEDED therefore recovers from every state that is still owed money;
 // the caller must check that the payment is for the current invoice.
+// PAYMENT_RECORDED does the same when a merchant settles the cycle by hand.
 //
 // TEST SCENARIOS (separate test file)
 // -----------------------------------
@@ -244,6 +245,8 @@ export const subscriptionMachine = setup({
             actions: 'recordFailure',
           },
         ],
+        // The answer to the charge was lost, and a person confirmed the payment.
+        PAYMENT_RECORDED: { target: 'active', actions: 'resetRetryCount' },
         CANCEL_REQUESTED: { target: 'cancelled' },
         REFUND_REQUESTED: { target: 'refunded' },
       },
@@ -252,6 +255,7 @@ export const subscriptionMachine = setup({
     retrying: {
       on: {
         CHARGE_SUCCEEDED: { target: 'active', actions: 'resetRetryCount' },
+        PAYMENT_RECORDED: { target: 'active', actions: 'resetRetryCount' },
         RETRY_DUE: { target: 'charging' },
         RETRIES_EXHAUSTED: { target: 'va_fallback' },
         TRANSFER_REQUESTED: { target: 'va_fallback' },
@@ -265,6 +269,7 @@ export const subscriptionMachine = setup({
     va_fallback: {
       on: {
         CHARGE_SUCCEEDED: { target: 'active', actions: 'resetRetryCount' },
+        PAYMENT_RECORDED: { target: 'active', actions: 'resetRetryCount' },
         VA_CREATED: { actions: 'recordVA' },
         SKIP_CYCLE_REQUESTED: { target: 'paused' },
         VA_CREDITED: {
@@ -283,6 +288,7 @@ export const subscriptionMachine = setup({
     ussd_fallback: {
       on: {
         CHARGE_SUCCEEDED: { target: 'active', actions: 'resetRetryCount' },
+        PAYMENT_RECORDED: { target: 'active', actions: 'resetRetryCount' },
         USSD_PAID: {
           target: 'active',
           actions: 'resetRetryCount',
@@ -296,6 +302,7 @@ export const subscriptionMachine = setup({
     whatsapp_fallback: {
       on: {
         CHARGE_SUCCEEDED: { target: 'active', actions: 'resetRetryCount' },
+        PAYMENT_RECORDED: { target: 'active', actions: 'resetRetryCount' },
         WHATSAPP_PAID: {
           target: 'active',
           actions: 'resetRetryCount',
@@ -336,5 +343,3 @@ export const subscriptionMachine = setup({
     },
   },
 });
-
-export type SubscriptionMachine = typeof subscriptionMachine;

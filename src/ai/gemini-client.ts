@@ -128,8 +128,3 @@ export function getGeminiClient(): GeminiClient {
   }
   return _instance;
 }
-
-/** Test seam: reset the singleton (used by unit tests). */
-export function resetGeminiClient() {
-  _instance = null;
-}

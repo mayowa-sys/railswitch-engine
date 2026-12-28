@@ -1,7 +1,6 @@
 //
 // These tests verify the orchestrator wires correctly to the NombaClient and
-// surfaces results faithfully. Full cascade behavior is the wrapper's job
-// (separate test file, separate PR).
+// surfaces results faithfully. The cascade itself is tested in tests/recovery.
 
 import { describe, it, expect, beforeEach, vi } from 'vitest';
 import { RailOrchestrator } from '../../src/rails/orchestrator.js';
@@ -123,7 +122,7 @@ describe('RailOrchestrator', () => {
   });
 
   describe('sendWhatsAppRecovery', () => {
-    it('is a stub — logs a warning and returns', async () => {
+    it('warns and does nothing when WhatsApp is not configured', async () => {
       const result = await orchestrator.sendWhatsAppRecovery({
         context: makeContext(),
         invoiceId: 'inv_42',
@@ -189,6 +188,13 @@ describe('RailOrchestrator', () => {
           merchantTxRef: 'refund_inv42_001',
         }),
       );
+    });
+
+    it("doesn't log the account number it looks up", async () => {
+      silentLogger.info.mockClear();
+      await orchestrator.lookupBankForRefund('044', '0123456789');
+      expect(silentLogger.info).toHaveBeenCalled();
+      expect(JSON.stringify(silentLogger.info.mock.calls)).not.toContain('0123456789');
     });
   });
 });

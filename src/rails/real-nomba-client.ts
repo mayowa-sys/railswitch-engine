@@ -1,5 +1,5 @@
 //
-// Production NombaClient implementation — landed July 1 2026.
+// Production NombaClient implementation.
 // Translates between RailSwitch's NombaClient interface and Nomba's REST API.
 //
 // Auth: OAuth 2.0 client_credentials. Token cached in-memory, refreshed at
@@ -22,7 +22,7 @@ import type {
 } from './nomba-client.js';
 import { UnsupportedRailError } from './nomba-client.js';
 import { GlobalLogger } from '../utils/logger.js';
-import { accountReference, cardReference, koboToNaira } from './nomba-format.js';
+import { accountReference, cardReference, describeDecline, koboToNaira } from './nomba-format.js';
 
 const TOKEN_REFRESH_MARGIN_MS = 55 * 60 * 1000; // refresh at 55 min
 const TOKEN_VALIDITY_MS = 60 * 60 * 1000; // 1 hour
@@ -92,11 +92,9 @@ export class RealNombaClient implements NombaClient {
     if (charge.otpRequired) {
       return { status: 'failed', reason: 'card_declined', retryable: false, processedAt, attemptRef };
     }
-    const failure = String(charge.responseCode || charge.message || json.description || '').toLowerCase();
     return {
       status: 'failed',
-      reason: mapFailureReason(failure),
-      retryable: isRetryableFailure(failure),
+      ...describeDecline(charge.responseCode, charge.message || json.description),
       processedAt,
       attemptRef,
     };
@@ -280,19 +278,4 @@ type NombaData = Record<string, any>;
 
 function nombaData(json: Record<string, unknown>): NombaData {
   return (json.data ?? json) as NombaData;
-}
-
-function isRetryableFailure(code: string): boolean {
-  const retryable = ['insufficient', 'network', 'timeout', 'limit', 'processing', 'unavailable'];
-  return retryable.some((r) => code.includes(r));
-}
-
-function mapFailureReason(code: string): ChargeResult extends { status: 'failed'; reason: infer R } ? R : never {
-  if (code.includes('insufficient')) return 'insufficient_funds' as never;
-  if (code.includes('expired') || code.includes('invalid_card')) return 'card_expired' as never;
-  if (code.includes('decline') || code.includes('do_not_honor')) return 'card_declined' as never;
-  if (code.includes('network') || code.includes('timeout')) return 'network_error' as never;
-  if (code.includes('bank') || code.includes('issuer')) return 'bank_unavailable' as never;
-  if (code.includes('limit') || code.includes('exceed')) return 'limit_exceeded' as never;
-  return 'unknown' as never;
 }

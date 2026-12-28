@@ -1,5 +1,5 @@
 //
-// Rail orchestrator scaffold.
+// Rail orchestrator.
 //
 // RESPONSIBILITY
 // --------------
@@ -7,23 +7,13 @@
 // translates rail outcomes (success, failure, webhook receipt) back into
 // state machine events.
 //
-// SCOPE OF THIS FILE (pre-window)
-// -------------------------------
-// Method stubs and the dependency-injection shape. No real cascade wiring,
-// no retry timing, no webhook listeners. Each method logs what it would do
-// and returns. The full implementation lands in the window phase.
-//
-// IMPORTANT
-// ---------
-// Like the state machine, this is internal-only logic. The orchestrator
-// does not perform DB writes — it asks the wrapper (separate, not yet
-// written) to persist the resulting state machine events.
+// It never writes to the database. The wrapper persists state machine events.
 
 import { koboToNaira } from './nomba-format.js';
 import type { NombaClient } from './nomba-client.js';
 import type { SubscriptionContext } from '../state-machines/subscription.js';
 import { getWhatsAppService } from './whatsapp-service.js';
-import { getEmailTransport, paymentFailedEmail, paymentRecoveredEmail, subscriptionCancelledEmail, aiDunningReminderEmail } from './email-service.js';
+import { getEmailTransport, paymentFailedEmail, paymentRecoveredEmail, aiDunningReminderEmail } from './email-service.js';
 import { generatePortalLink } from '../routes/portal.js';
 import { db } from '../db/client.js';
 import { CustomersTable } from '../schema/customers.schema.js';
@@ -31,6 +21,7 @@ import { SubscriptionsTable } from '../schema/subscriptions.schema.js';
 import { InvoicesTable } from '../schema/invoices.schema.js';
 import { PlansTable } from '../schema/plans.schema.js';
 import { eq } from 'drizzle-orm';
+import { amountDue } from '../invoices/receipts.js';
 
 export interface OrchestratorLogger {
   info(msg: string, meta?: Record<string, unknown>): void;
@@ -159,7 +150,6 @@ export class RailOrchestrator {
   /**
    * Called when the state machine enters `whatsapp_fallback`. Sends a
    * templated WhatsApp message with VA details + USSD code + checkout link.
-   * Real implementation lands in the window phase (WhatsApp Cloud API).
    */
   async sendWhatsAppRecovery(input: { context: SubscriptionContext; invoiceId: string }) {
     this.logger.info('sendWhatsAppRecovery', {
@@ -203,7 +193,7 @@ export class RailOrchestrator {
       to: customer?.phone ?? '2348000000000',
       accountNumber: subscription?.va_id ?? undefined,
       bankName: 'Nomba',
-      amount: invoice ? koboToNaira(Number(invoice.amount)) : undefined,
+      amount: invoice ? koboToNaira(amountDue(invoice)) : undefined,
       reference: input.invoiceId,
       paymentLink: portalLink,
       customerName: customer?.name ?? undefined,
@@ -265,23 +255,6 @@ export class RailOrchestrator {
   }
 
   /**
-   * Send subscription cancelled email.
-   */
-  async sendSubscriptionCancelledEmail(input: { customerId: string; merchantId: string }) {
-    const email = getEmailTransport();
-    const [customer] = await db.select().from(CustomersTable).where(eq(CustomersTable.id, input.customerId)).limit(1);
-    if (!customer) return;
-
-    const [sub] = await db.select().from(SubscriptionsTable).where(eq(SubscriptionsTable.customer_id, input.customerId)).limit(1);
-    const [plan] = sub ? await db.select().from(PlansTable).where(eq(PlansTable.id, sub.plan_id)).limit(1) : [null];
-
-    const portalLink = generatePortalLink(customer.id, input.merchantId);
-    const msg = subscriptionCancelledEmail({ customerName: customer.name ?? 'Customer', planName: plan?.name ?? 'Your', portalLink });
-    msg.to = customer.email;
-    await email.send(msg);
-  }
-
-  /**
    * Send dunning reminder email.
    */
   async sendDunningReminder(input: { customerId: string; merchantId: string; invoiceId: string; amount: number; dayNumber: number }) {
@@ -310,7 +283,7 @@ export class RailOrchestrator {
    * Required before initiating a refund transfer.
    */
   async lookupBankForRefund(bankCode: string, accountNumber: string) {
-    this.logger.info('lookupBankForRefund', { bankCode, accountNumber });
+    this.logger.info('lookupBankForRefund', { bankCode });
     return this.nomba.lookupBankAccount(bankCode, accountNumber);
   }
 

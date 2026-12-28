@@ -5,6 +5,7 @@ import { db } from '../db/client.js';
 import { WebhookEndpointsTable } from '../schema/webhook_endpoints.schema.js';
 import { WebhookEventsTable } from '../schema/webhook_events.schema.js';
 import { WebhookDeliveryAttemptsTable } from '../schema/webhook_events.schema.js';
+import { webhookUrlProblem } from '../webhooks/target.js';
 
 export const webhookManagementRouter = Router();
 
@@ -15,8 +16,9 @@ function generateSecret(): string {
 webhookManagementRouter.post('/endpoints', async (req: Request, res: Response) => {
   try {
     const { url } = req.body;
-    if (!url) {
-      res.status(400).json({ error: { code: 'INVALID_REQUEST', message: 'url is required' } });
+    const problem = webhookUrlProblem(url);
+    if (problem) {
+      res.status(400).json({ error: { code: 'INVALID_REQUEST', message: problem } });
       return;
     }
 
@@ -104,6 +106,12 @@ webhookManagementRouter.patch('/endpoints/:id', async (req: Request, res: Respon
 
     if (!endpoint) {
       res.status(404).json({ error: { code: 'RESOURCE_NOT_FOUND', message: 'Endpoint not found' } });
+      return;
+    }
+
+    const problem = url === undefined ? undefined : webhookUrlProblem(url);
+    if (problem) {
+      res.status(400).json({ error: { code: 'INVALID_REQUEST', message: problem } });
       return;
     }
 

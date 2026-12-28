@@ -74,7 +74,7 @@ All `/v1` endpoints except register/login require `Authorization: Bearer sk_…`
 | Catalogue | `/v1/plans`, `/v1/customers`, `/v1/payment-methods` |
 | Billing | `/v1/subscriptions` (create, pause, resume, cancel, plan-change preview), `/v1/invoices` (+ PDF) |
 | Recovery ops | `/v1/actions/:id/{retry, fallback, send-reminder, mark-recovered, refund}` |
-| Webhooks | `/v1/webhooks/endpoints`, `/v1/webhooks/deliveries` (+ replay), `/v1/webhooks/events`. The `RailSwitch-Signature` header is the hex HMAC-SHA256 of the raw body, keyed with the endpoint's secret. Two events need a person: `payment.short` (less money arrived than was billed) and `charge.unconfirmed` (a card charge got no answer; check it with Nomba) |
+| Webhooks | `/v1/webhooks/endpoints`, `/v1/webhooks/deliveries` (+ replay), `/v1/webhooks/events`. The `RailSwitch-Signature` header is the hex HMAC-SHA256 of the raw body, keyed with the endpoint's secret. Endpoints must be public `https` addresses, and redirects aren't followed. Two events need a person: `payment.short` (less money arrived than was billed) and `charge.unconfirmed` (a card charge got no answer; check it with Nomba) |
 | AI | `/v1/ai/dunning-preview`, `/v1/ai/retry-recommendation`, `/v1/ai/churn` |
 | Customer portal | `POST /v1/portal/customers/:id/portal-link`; signed-token `/v1/portal/subscription/*` |
 | Provider ingress | `POST /webhooks/nomba` |

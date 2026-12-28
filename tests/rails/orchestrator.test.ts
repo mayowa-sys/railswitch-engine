@@ -189,5 +189,12 @@ describe('RailOrchestrator', () => {
         }),
       );
     });
+
+    it("doesn't log the account number it looks up", async () => {
+      silentLogger.info.mockClear();
+      await orchestrator.lookupBankForRefund('044', '0123456789');
+      expect(silentLogger.info).toHaveBeenCalled();
+      expect(JSON.stringify(silentLogger.info.mock.calls)).not.toContain('0123456789');
+    });
   });
 });

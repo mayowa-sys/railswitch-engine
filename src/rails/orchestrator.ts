@@ -283,7 +283,7 @@ export class RailOrchestrator {
    * Required before initiating a refund transfer.
    */
   async lookupBankForRefund(bankCode: string, accountNumber: string) {
-    this.logger.info('lookupBankForRefund', { bankCode, accountNumber });
+    this.logger.info('lookupBankForRefund', { bankCode });
     return this.nomba.lookupBankAccount(bankCode, accountNumber);
   }
 

@@ -356,7 +356,6 @@ export class CascadeCoordinator {
       this.logger.info('VA created and cascade advanced', {
         subscriptionId,
         vaId: va.vaId,
-        accountNumber: va.accountNumber,
       });
 
       await emitWebhooks({

@@ -89,11 +89,11 @@ webhooksRouter.post('/nomba', async (req: Request, res: Response) => {
         break;
       }
       case 'transfer.success': {
-        logger.info('Transfer succeeded', { requestId, data: eventData });
+        logger.info('Transfer succeeded', { requestId });
         break;
       }
       case 'transfer.failed': {
-        logger.warn('Transfer failed', { requestId, data: eventData });
+        logger.warn('Transfer failed', { requestId });
         break;
       }
       default: {

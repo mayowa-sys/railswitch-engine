@@ -13,6 +13,7 @@ import { RailOrchestrator } from '../../src/rails/orchestrator.js';
 import { SubscriptionWrapper } from '../../src/wrapper/subscription-wrapper.js';
 import { DrizzleSubscriptionRepository } from '../../src/db/drizzle-repository.js';
 import { createCascadeCoordinator } from '../../src/rails/billing-handler-dependencies.js';
+import { captureLogs } from '../support/console-output.js';
 
 // Like BullMQ, adding a job whose id already exists does nothing.
 const queue = vi.hoisted(() => {
@@ -141,4 +142,15 @@ describe('when a transfer account expires', () => {
     expect(await t.state()).toBe('va_fallback');
     expect(t.message).not.toHaveBeenCalled();
   });
+});
+
+it("doesn't log the number of a transfer account it opens", async () => {
+  const t = await setup('va_fallback');
+  vi.spyOn(RailOrchestrator.prototype, 'createVirtualAccount').mockResolvedValue({
+    vaId: 'va_1', accountNumber: '0123456789', bankName: 'Mock Bank', expiresAt: new Date().toISOString(),
+  });
+  const logs = captureLogs();
+  expect(await t.timers.initiateVAFallback(t.sub, t.inv, 5000, mer)).toBe(true);
+  expect(logs()).toContain(t.sub);
+  expect(logs()).not.toContain('0123456789');
 });

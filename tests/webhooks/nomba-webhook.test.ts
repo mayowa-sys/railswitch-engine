@@ -7,6 +7,7 @@ import { createHmac } from 'node:crypto';
 import { eq } from 'drizzle-orm';
 import { app } from '../../src/app.js';
 import { serve } from '../support/serve.js';
+import { captureLogs } from '../support/console-output.js';
 import { db, pool } from '../../src/db/client.js';
 import { MerchantsTable } from '../../src/schema/merchants.schema.js';
 import { CustomersTable } from '../../src/schema/customers.schema.js';
@@ -350,5 +351,20 @@ describe('how much arrived', () => {
     expect((await post(short, signed(short))).status).toBe(200);
     expect(await status()).toEqual({ state: 'retrying', invoice: 'open' });
     expect(Number((await invoiceRow(inv)).amount_paid)).toBe(3000);
+  });
+});
+
+describe('Nomba webhook logs', () => {
+  it.each(['transfer.success', 'transfer.failed'])('names a %s event without copying it', async (event_type) => {
+    const { event } = await setup('charging');
+    const payout = {
+      ...event, event_type,
+      data: { ...event.data, customer: { senderName: 'Ada Obi', accountNumber: '0123456789' } },
+    };
+    const logs = captureLogs();
+    expect((await post(payout, signed(payout))).status).toBe(200);
+    expect(logs()).toContain(payout.requestId);
+    expect(logs()).not.toMatch(/0123456789|Ada Obi/);
+    vi.restoreAllMocks();
   });
 });

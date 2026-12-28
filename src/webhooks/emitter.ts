@@ -7,6 +7,7 @@ import { WebhookEndpointsTable } from '../schema/webhook_endpoints.schema.js';
 import { WebhookEventsTable, WebhookDeliveryAttemptsTable } from '../schema/webhook_events.schema.js';
 import { and, eq, lte, ne } from 'drizzle-orm';
 import { GlobalLogger } from '../utils/logger.js';
+import { postWebhook, RefusedAddressError } from './target.js';
 
 const logger = new GlobalLogger('Webhooks');
 
@@ -67,28 +68,31 @@ export async function emitWebhooks({ event, data, merchant_id }: WebhookPayload)
 /** Send one delivery and record how it went. */
 async function deliver(delivery: Delivery, endpoint: Endpoint, event: string, data: unknown): Promise<void> {
   const body = JSON.stringify({ event, data });
-  const response = await fetch(endpoint.url, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json', 'RailSwitch-Signature': signPayload(body, endpoint.secret) },
-    body,
-    signal: AbortSignal.timeout(10_000),
-  }).catch(() => null); // no connection, or no answer in time
+  const headers = { 'Content-Type': 'application/json', 'RailSwitch-Signature': signPayload(body, endpoint.secret) };
+  // null: no connection, no answer in time, or an address we won't call
+  const status_code = await postWebhook(endpoint.url, headers, body).catch((err: unknown) => {
+    if (err instanceof RefusedAddressError) {
+      logger.warn('Webhook not sent', { reason: err.message, endpointId: endpoint.id, deliveryId: delivery.id });
+    }
+    return null;
+  });
+  const accepted = status_code !== null && status_code >= 200 && status_code < 300;
 
   const now = new Date();
   const attempts = delivery.attempts + 1;
-  const status = response?.ok ? 'delivered' : attempts >= MAX_ATTEMPTS ? 'failed' : 'pending';
+  const status = accepted ? 'delivered' : attempts >= MAX_ATTEMPTS ? 'failed' : 'pending';
   await db
     .update(WebhookDeliveryAttemptsTable)
     .set({
       status,
       attempts,
-      status_code: response?.status ?? null,
+      status_code,
       delivered_at: status === 'delivered' ? now : null,
       next_attempt_at: status === 'pending' ? new Date(now.getTime() + RETRY_BACKOFF_MS[attempts]!) : null,
     })
     .where(eq(WebhookDeliveryAttemptsTable.id, delivery.id));
 
-  if (response) {
+  if (status_code !== null) {
     await db.update(WebhookEndpointsTable).set({ last_delivery_at: now }).where(eq(WebhookEndpointsTable.id, endpoint.id));
   }
   if (status === 'failed') await markFailing(endpoint.id);
